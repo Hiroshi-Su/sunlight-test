@@ -546,10 +546,22 @@ export function mountRoomUi(
   };
   const texOptions: Record<string, string> = { 'なし': 'none', ...Object.fromEntries(ROOM_TEXTURES.map((t) => [t.id, t.id])) };
   if (ROOM_TEXTURES.length === 0) ftx.add({ text: 'src/private/textures/ に画像（png・jpg・webp）を置くと選べます' }, 'text').name('画像').disable();
+  // 壁 4 面（右・左・手前・奥）にまとめて同じ画像を貼る・外す。面ごとの設定は下の各面で変えられる
+  const WALLS = ['right', 'left', 'front', 'back'] as const;
+  const wallsAll = { image: WALLS.every((g) => settings.textures[g].image === settings.textures.right.image) ? settings.textures.right.image : 'none' };
+  if (ROOM_TEXTURES.length > 0) {
+    ftx.add(wallsAll, 'image', texOptions).name('壁 4 面にまとめて貼る').onChange((id: string) => {
+      for (const g of WALLS) settings.textures[g].image = id;
+      ftx.controllersRecursive().forEach((c) => c.updateDisplay());
+      texShows.forEach((s) => s());
+    });
+  }
+  const texShows: (() => void)[] = [];
   for (const g of TEX_SURFACES) {
     const tf = ftx.addFolder(TEX_LABEL[g]);
     const t = settings.textures[g];
     const show = (): void => { cSize.show(t.image !== 'none'); cGain.show(t.image !== 'none'); };
+    texShows.push(() => { show(); if (t.image !== 'none') tf.open(); });
     tf.add(t, 'image', texOptions).name('画像').onChange(show);
     const cSize = tf.add(t, 'sizeM', 0.05, 10, 0.05).name('画像 1 枚の幅（m。この幅ごとに繰り返す）');
     const cGain = tf.add(t, 'gain', 0, 2, 0.01).name('明るさの倍率');
