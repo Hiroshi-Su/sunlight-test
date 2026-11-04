@@ -63,11 +63,13 @@ uniform vec3 uGlassWaveB[6]; // 虹の強さ（色ごとの屈折率の差の倍
 uniform vec3 uGlassTintF[6]; // ガラスを真正面から通る光の割合（色ごと。ガラスの種類と色）
 uniform int uPoolOn;         // 床の水盤
 uniform float uPoolDepth;    // 水盤の深さ
+uniform vec4 uPoolRect;      // 水盤のくぼみの壁（x0, x1, z0, z1）。STEP の床の穴のときだけ。四角い部屋では遠くに置いて当たらない
 uniform int uCloudOn;        // 窓の外の空に雲
 uniform int uCloudShadow;    // 雲が日差しをさえぎる
 uniform float uCloudY;       // 雲の高さ（m）
 uniform float uCloudScale;   // 1 / 雲のかたまりの大きさ（1/m）
 uniform float uCloudAmount, uCloudContrast, uCloudOpacity;
+uniform float uGlintCloud;   // 海・水盤に映るきらめきを雲で弱める度合い（0 で弱めない）
 uniform vec3 uCloudOffA, uCloudOffB;  // 雲の流れ（xy）と形の変化（z）。B は巻き戻した後の同じ動き
 uniform float uCloudBlend;
 const int MAX_PRISMS = ${MAX_PRISMS};
@@ -457,6 +459,8 @@ float cloudTrans(vec3 p) {
   float t = (uCloudY - p.y) / max(uSunDir.y, 0.02);
   return 1.0 - uCloudOpacity * cloudDensity(p.xz + uSunDir.xz * t, 3);
 }
+// 海・水盤に映るきらめきに掛ける、雲の通り抜け（uGlintCloud で弱め方を変える。0 で雲があっても弱めない）
+float glintTrans(vec3 p) { return mix(1.0, cloudTrans(p), uGlintCloud); }
 // ---- 灯台の光（夜）。沖の灯台から、水平な円すいの光の帯が回る（上から見て時計回り） ----
 // 灯台から向き w へ出る光の強さ（0〜1）：いちばん近い帯の軸からの角度で決まる（ガウス形。縁で約 6%）。帯の向きは (−sin a, 0, cos a)
 float lhProfile(vec3 w) {
@@ -618,7 +622,7 @@ vec3 seaRadiance(vec3 o, vec3 d) {
   vec2 dh = normalize(d.xz + 1e-6), sh = normalize(uSunDir.xz + 1e-6);
   float toward = pow(0.5 + 0.5 * dot(dh, sh), 4.0);
   vec3 body = uSeaBody + uSunE * (vec3(0.02, 0.09, 0.07) * (uSeaLook.y * crest * (0.25 + toward) * max(uSunDir.y, 0.0)));
-  vec3 c = F * cloudySky(x, r) + uSeaGlintE * (seaGlint(n, v, uSeaLook.x + sw.w) * cloudTrans(x)) + (1.0 - F) * body;
+  vec3 c = F * cloudySky(x, r) + uSeaGlintE * (seaGlint(n, v, uSeaLook.x + sw.w) * glintTrans(x)) + (1.0 - F) * body;
   // 灯台の光が当たっている海面のきらめき（帯がこちらを向いたときは、灯火から手前へ光の道ができる）
   if (uLhOn > 0.0) {
     vec3 lv = uLhPos - x;
@@ -1492,6 +1496,35 @@ vec3 bottomSun(vec3 b, float fade, vec3 edge, float flatSun, float inner) {
   return uSunE * c + prismLight(top, up);
 }
 
+// 水盤のくぼみの壁（STEP の床の穴の壁。src/room/gpu.ts と同じ）。o から d へ進んで壁に当たるまでの距離（w）と、壁の内向きの向き（xyz）。
+// o がくぼみの外（穴の縁）なら、すぐ当たる
+vec4 poolPitWall(vec3 o, vec3 d) {
+  vec4 r = uPoolRect;
+  if (o.x < r.x || o.x > r.y || o.z < r.z || o.z > r.w) return vec4(normalize(vec3(-d.x, 0.0, -d.z) + vec3(1e-6)), 0.0);
+  vec4 h = vec4(0.0, 0.0, 0.0, 1e9);
+  if (d.x > 1e-6) { float t = (r.y - o.x) / d.x; if (t < h.w) h = vec4(-1.0, 0.0, 0.0, t); }
+  if (d.x < -1e-6) { float t = (r.x - o.x) / d.x; if (t < h.w) h = vec4(1.0, 0.0, 0.0, t); }
+  if (d.z > 1e-6) { float t = (r.w - o.z) / d.z; if (t < h.w) h = vec4(0.0, 0.0, -1.0, t); }
+  if (d.z < -1e-6) { float t = (r.z - o.z) / d.z; if (t < h.w) h = vec4(0.0, 0.0, 1.0, t); }
+  return h;
+}
+// くぼみの壁の点 w（水の中）に届く日差し。水面で屈折した日差しが、水面のくぼみの上の所から入り、壁を向いた面を照らす（光の網目は入れない）
+vec3 pitWallSun(vec3 w, vec3 n) {
+  if (uSunE.x + uSunE.y + uSunE.z <= 0.0 || uSunDir.y <= 0.0) return vec3(0.0);
+  vec3 ts = refract(-uSunDir, vec3(0.0, 1.0, 0.0), 1.0 / IOR);
+  float c = dot(n, -ts);
+  if (c <= 0.0) return vec3(0.0);
+  float s = w.y / min(ts.y, -1e-3);
+  vec3 e = w - ts * s;
+  vec4 r = uPoolRect;
+  if (e.x < r.x || e.x > r.y || e.z < r.z || e.z > r.w) return vec3(0.0);
+  vec3 e0 = vec3(e.x, EPS, e.z);
+  if (!seesOutside(e0, uSunDir)) return vec3(0.0);
+  vec3 k = uSunE * (c * (1.0 - fresnelWater(uSunDir.y)) * cloudTrans(e0)) * exp(-WATER_ABS * s);
+  if (uGlassMask > 0.5) k *= glassSunFactor(e0, uSunDir, false);
+  return k;
+}
+
 // 水盤：水面で反射する光と、屈折して底から戻る光を、反射の割合（フレネル）で混ぜる
 vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
   // 壁の下が開いているときは、つながる面に近いほど窓の外の海と同じ波（WebGL2 の海は正弦波）
@@ -1528,6 +1561,12 @@ vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
     }
   }
   vec3 lb = texAlbedo(3, b, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
+  // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
+  vec4 pw = poolPitWall(p, rd);
+  if (pw.w < tb) {
+    vec3 w = p + rd * pw.w;
+    lb = texAlbedo(3, w, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((pitWallSun(w, pw.xyz) + PI * ind * exp(-WATER_ABS * -w.y)) + spotBottom(w)) * exp(-WATER_ABS * pw.w);
+  }
   // 海とつながる面を、底に着く前に抜けると、その先は深い海の水（窓の外の海の水の色）。ガラスで仕切るときはガラスの色を掛ける
   int wf;
   float tw = poolSeaWall(p, rd, wf);
@@ -1542,7 +1581,7 @@ vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
   vec3 lr;
   if (inWindow(f2, q)) {
     // 映り込んだ太陽のきらめき
-    lr = outsideRadiance(q, rr) + uSunE * (sunLobe(rr) * cloudTrans(q));
+    lr = outsideRadiance(q, rr) + uSunE * (sunLobe(rr) * glintTrans(q));
   } else {
     lr = surfaceRadiance(f2, q, ind);
   }

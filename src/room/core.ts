@@ -181,6 +181,7 @@ export class RoomCore {
   private refKey = '';
   private refSpot = 0;
   private refMoon = 0;
+  private refCloud = [-1, -1];
   private refColor: number[] = [];
   /** 月明かりの今の点き具合（0〜1。状態表示に使う） */
   moonOn = 0;
@@ -261,6 +262,7 @@ export class RoomCore {
       uPoolSeaMask: { value: 0 },                                // 水盤が海とつながる面（ビット）
       uPoolSeaReach: { value: 2 },                               // 海の波が部屋に入る距離（m）
       uPoolDepth: { value: 0.3 },
+      uPoolRect: { value: new THREE.Vector4(-1e4, 1e4, -1e4, 1e4) }, // 水盤のくぼみの壁（x0, x1, z0, z1）。STEP の床の穴のときだけ。四角い部屋では遠くに置いて当たらない
       uWaveAmp: { value: 1 },
       uPOOLPh: { value: phases.pool },
       uSEAPh: { value: phases.sea },
@@ -272,6 +274,7 @@ export class RoomCore {
       uCloudAmount: { value: 0.45 },
       uCloudContrast: { value: CLOUD_CONTRAST },
       uCloudOpacity: { value: 0.8 },
+      uGlintCloud: { value: 1 },                                   // 海・水盤に映るきらめきを雲で弱める度合い（0 で弱めない）
       uCloudOffA: { value: new THREE.Vector3() },
       uCloudOffB: { value: new THREE.Vector3() },
       uCloudBlend: { value: 0 },
@@ -366,6 +369,8 @@ export class RoomCore {
       return c.every((q) => Math.abs(q[k]! - planes[p.face]!) < 1e-6);
     };
     const prims = (mesh?.prims ?? []).filter((p) => !onBox(p)).slice(0, MAX_ROOM_PRIMS);
+    const pr = mesh?.pitRect;
+    s.uPoolRect.value.set(...(pr ?? [-1e4, 1e4, -1e4, 1e4]));
     s.uPrimCount.value = prims.length;
     const bmin = new THREE.Vector3(Infinity, Infinity, Infinity), bmax = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
     for (const p of prims) {
@@ -709,6 +714,7 @@ export class RoomCore {
     s.uCloudScale.value = scale;
     s.uCloudAmount.value = settings.cloudAmount;
     s.uCloudOpacity.value = settings.cloudOpacity;
+    s.uGlintCloud.value = settings.glintCloud ? settings.glintCloudK : 0;
     s.uCloudOffA.value.copy(this.cloudDrift.a);
     s.uCloudOffB.value.copy(this.cloudDrift.b);
     s.uCloudBlend.value = this.cloudDrift.blend;
@@ -781,7 +787,7 @@ export class RoomCore {
       lh.mode, lh.distanceM, lh.offsetDeg, lh.heightM, lh.beams, lh.beamDeg, lh.strength, lh.color,
       moon.on, moon.strength, moon.skyStrength, moon.color, moon.azimuthDeg, moon.altitudeDeg, moon.mode, real ? Math.round(phaseK * 100) : 0, preview, JSON.stringify(moon.skyCurve), JSON.stringify(moon.lightCurve), moon.seaRoadAltDeg, moon.seaRoadOffsetDeg, JSON.stringify(settings.glass), JSON.stringify(settings.glassSpecs), JSON.stringify(settings.openings), JSON.stringify(settings.textures), this.textures.key,
       settings.bounces, settings.seaView, settings.seaRipples, settings.pool, settings.poolReflect, settings.waveAmp, settings.poolDepthM, settings.seaLevelM, settings.perf.spp, settings.poolSea, settings.poolSeaReachM, this.winRect.toArray(),
-      cloudsOn, settings.cloudShadow, settings.cloudAmount, settings.cloudOpacity, settings.cloudSizeM, settings.cloudHeightM,
+      cloudsOn, settings.cloudShadow, settings.glintCloud, settings.glintCloudK, settings.cloudSizeM, settings.cloudHeightM,
       settings.screenArea, !!screen, screen?.def.id, settings.screenGain,
     ].join();
     if (!this.lastCam.equals(camera.matrixWorld) || !this.lastProj.equals(camera.projectionMatrix) || key !== this.refKey) {
@@ -807,9 +813,20 @@ export class RoomCore {
       this.refSpot = spotW;
       this.refMoon = moonW;
     }
+    // 雲の量・厚さが変わったとき（作った天気で少しずつ変わる）も、最初からやり直さず同じように追従させる（やり直すと、そのたびに照り返しがざらついてちらつく）
+    if (Math.abs(settings.cloudAmount - (this.refCloud[0] ?? -1)) > 1e-4 || Math.abs(settings.cloudOpacity - (this.refCloud[1] ?? -1)) > 1e-4) {
+      this.samples = Math.min(this.samples, 16);
+      this.refCloud = [settings.cloudAmount, settings.cloudOpacity];
+    }
     // 雲の影・スクリーンの映像は絶えず動くので、照り返しが遅れすぎないよう、直近 32 枚ぶんまでの平均にとどめる
     // （直射日光と映像そのものは毎フレーム計算し直すので遅れない。遅れるのは、それが周りを照らす照り返しの部分だけ）
-    if ((cloudsOn && settings.cloudShadow) || screen) this.samples = Math.min(this.samples, 32);
+    if (screen) this.samples = Math.min(this.samples, 32);
+    // 雲の影は、雲がゆっくり流れるほど長く平均してよい。雲のかたまりの大きさの 4% を流れる間（雲の影のぼけた縁より短い）までにとどめる。
+    // 32 枚に固定すると、照り返しのざらつきが残り、壁の光がちらついて見える
+    if (cloudsOn && settings.cloudShadow) {
+      const frames = 0.04 * settings.cloudSizeM / Math.max(1, settings.windMS) * 60;
+      this.samples = Math.min(this.samples, Math.round(Math.min(256, Math.max(32, frames))));
+    }
     // 灯台の帯が部屋の近くを通る間は、照り返しが帯に遅れて付いてこないよう、直近 8 枚ぶんまでの平均にとどめる（帯は約 0.2 秒で通り過ぎる）
     if (this.lighthouseFacing > 0.003) this.samples = Math.min(this.samples, 8);
 

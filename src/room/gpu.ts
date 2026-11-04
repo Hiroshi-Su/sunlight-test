@@ -340,6 +340,8 @@ fn cloudTrans(p: vec3f) -> f32 {
   let t = (u.uCloudY - p.y) / max(u.uSunDir.y, 0.02);
   return 1.0 - u.uCloudOpacity * cloudDensity(p.xz + u.uSunDir.xz * t, 3);
 }
+// 海・水盤に映るきらめきに掛ける、雲の通り抜け（uGlintCloud で弱め方を変える。0 で雲があっても弱めない）
+fn glintTrans(p: vec3f) -> f32 { return mix(1.0, cloudTrans(p), u.uGlintCloud); }
 // 雲のある空：点 o から向き d（上向き）に見える空の明るさ
 // ---- 灯台の光（夜。GLSL 版の説明を参照） ----
 fn lhProfile(w: vec3f) -> f32 {
@@ -513,7 +515,7 @@ fn seaRadiance(o: vec3f, d: vec3f) -> vec3f {
   let sh = normalize(u.uSunDir.xz + 1e-6);
   let toward = pow(0.5 + 0.5 * dot(dh, sh), 4.0);
   let body = u.uSeaBody + u.uSunE * (vec3f(0.02, 0.09, 0.07) * (u.uSeaLook.y * crest * (0.25 + toward) * max(u.uSunDir.y, 0.0)));
-  var c = F * cloudySky(x, r) + u.uSeaGlintE * (seaGlint(n, v, u.uSeaLook.x + sw.w) * cloudTrans(x)) + (1.0 - F) * body;
+  var c = F * cloudySky(x, r) + u.uSeaGlintE * (seaGlint(n, v, u.uSeaLook.x + sw.w) * glintTrans(x)) + (1.0 - F) * body;
   // 灯台の光が当たっている海面のきらめき（帯がこちらを向いたときは、灯火から手前へ光の道ができる）
   if (u.uLhOn > 0.0) {
     let lv = u.uLhPos - x;
@@ -1398,6 +1400,35 @@ fn poolSurfaceView(p: vec3f, d: vec3f) -> vec3f {
   return mix(poolWave(p.xz), s, k);
 }
 
+// 水盤のくぼみの壁（STEP の床の穴の壁。src/room/gl.ts と同じ）。o から d へ進んで壁に当たるまでの距離（w）と、壁の内向きの向き（xyz）。
+// o がくぼみの外（穴の縁）なら、すぐ当たる
+fn poolPitWall(o: vec3f, d: vec3f) -> vec4f {
+  let r = u.uPoolRect;
+  if (o.x < r.x || o.x > r.y || o.z < r.z || o.z > r.w) { return vec4f(normalize(vec3f(-d.x, 0.0, -d.z) + vec3f(1e-6)), 0.0); }
+  var h = vec4f(0.0, 0.0, 0.0, 1e9);
+  if (d.x > 1e-6) { let t = (r.y - o.x) / d.x; if (t < h.w) { h = vec4f(-1.0, 0.0, 0.0, t); } }
+  if (d.x < -1e-6) { let t = (r.x - o.x) / d.x; if (t < h.w) { h = vec4f(1.0, 0.0, 0.0, t); } }
+  if (d.z > 1e-6) { let t = (r.w - o.z) / d.z; if (t < h.w) { h = vec4f(0.0, 0.0, -1.0, t); } }
+  if (d.z < -1e-6) { let t = (r.z - o.z) / d.z; if (t < h.w) { h = vec4f(0.0, 0.0, 1.0, t); } }
+  return h;
+}
+// くぼみの壁の点 w（水の中）に届く日差し。水面で屈折した日差しが、水面のくぼみの上の所から入り、壁を向いた面を照らす（光の網目は入れない）
+fn pitWallSun(w: vec3f, n: vec3f) -> vec3f {
+  if (u.uSunE.x + u.uSunE.y + u.uSunE.z <= 0.0 || u.uSunDir.y <= 0.0) { return vec3f(0.0); }
+  let ts = refract(-u.uSunDir, vec3f(0.0, 1.0, 0.0), 1.0 / IOR);
+  let c = dot(n, -ts);
+  if (c <= 0.0) { return vec3f(0.0); }
+  let s = w.y / min(ts.y, -1e-3);
+  let e = w - ts * s;
+  let r = u.uPoolRect;
+  if (e.x < r.x || e.x > r.y || e.z < r.z || e.z > r.w) { return vec3f(0.0); }
+  let e0 = vec3f(e.x, EPS, e.z);
+  if (!seesOutside(e0, u.uSunDir)) { return vec3f(0.0); }
+  var k = u.uSunE * (c * (1.0 - fresnelWater(u.uSunDir.y)) * cloudTrans(e0)) * exp(-WATER_ABS * s);
+  if (u.uGlassMask > 0.5) { k *= glassSunFactor(e0, u.uSunDir, false); }
+  return k;
+}
+
 // 水盤：水面で反射する光と、屈折して底から戻る光を、反射の割合（フレネル）で混ぜる
 fn poolRadiance(p: vec3f, d: vec3f, ind: vec3f) -> vec3f {
   let n = waveNormal(poolSurfaceView(p, d));
@@ -1429,6 +1460,12 @@ fn poolRadiance(p: vec3f, d: vec3f, ind: vec3f) -> vec3f {
     }
   }
   var lb = texAlbedo(3, b, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
+  // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
+  let pw = poolPitWall(p, rd);
+  if (pw.w < tb) {
+    let w = p + rd * pw.w;
+    lb = texAlbedo(3, w, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((pitWallSun(w, pw.xyz) + PI * ind * exp(-WATER_ABS * -w.y)) + spotBottom(w)) * exp(-WATER_ABS * pw.w);
+  }
   // 海とつながる面を、底に着く前に抜けると、その先は深い海の水（窓の外の海の水の色）。ガラスで仕切るときはガラスの色を掛ける
   let wall = poolSeaWall(p, rd);
   if (wall.x < tb) {
@@ -1443,7 +1480,7 @@ fn poolRadiance(p: vec3f, d: vec3f, ind: vec3f) -> vec3f {
   let q = o + rr * e.t;
   var lr: vec3f;
   if (inWindow(e.face, q)) {
-    lr = outsideRadiance(q, rr) + u.uSunE * (sunLobe(rr) * cloudTrans(q));
+    lr = outsideRadiance(q, rr) + u.uSunE * (sunLobe(rr) * glintTrans(q));
   }
   else { lr = surfaceRadiance(e.face, q, ind); }
   lr += spotLamp(o, rr, e.t); // 水面に映るライトのきらめき

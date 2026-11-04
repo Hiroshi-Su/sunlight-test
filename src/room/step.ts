@@ -25,14 +25,26 @@ export interface RoomMesh {
   size: { widthM: number; depthM: number; heightM: number };
   prims: RoomPrim[];
   warnings: string[];
+  /** 床に開いた穴の下のくぼみ（ピット）の深さ（m）。くぼみは面にせず、水盤として扱う（ないときは 0） */
+  pitDepthM: number;
+  /** くぼみの壁の位置（部屋の座標の x0, x1, z0, z1。くぼみの面をまとめて囲む範囲）。ないときは null */
+  pitRect: [number, number, number, number] | null;
 }
 
 /** シェーダーに渡せる面の数の上限 */
 export const MAX_ROOM_PRIMS = 64;
 /** 部屋の外枠の平面からこれ以内（m）にある面は、外枠の面（窓・ガラスの設定が効く）として扱う */
 const BOUNDARY_TOL_M = 0.02;
-/** これより細い面（m）は、外枠の上にあっても縁（部屋の中の物）として扱う */
+/** これより細い面（m）は、外枠の平面の上になくても、接している外枠の面の番号を受け継ぐ（adoptNeighbours） */
 const MIN_BOUNDARY_SIZE_M = 0.1;
+/** 軸ごとに、これ以内（m）の座標は同じ値にそろえる（CAD の 1mm の面取りや、数 mm のずれをなくし、面の枚数を減らすため） */
+const WELD_M = 0.006;
+/** そろえる座標のまとまりの幅の上限（m）。近い値が続いても、これより広くはまとめない */
+const WELD_SPAN_M = 0.012;
+/** 床にくぼみ（水盤）があるとき、床からこの高さ（m）までに収まる面（くぼみの縁・低い段）は使わず、水盤にする */
+const POOL_RIM_M = 0.05;
+/** これより小さい面積（m²）の面は捨てる（そろえた後につぶれた面取り・厚さのない縁など） */
+const MIN_AREA_M2 = 1e-6;
 
 interface Face { loops: Vec3[][]; normal: Vec3 }
 
@@ -231,6 +243,45 @@ function splitFace(f: Face, warnings: string[]): { o: Vec3; u: Vec3; v: Vec3; tr
   return tris;
 }
 
+/** 多角形の面積ベクトル（向き × 面積。ニューウェルの方法） */
+function areaVector(l: Vec3[]): Vec3 {
+  return mul(l.reduce((a, p, i) => add(a, cross(p, l[(i + 1) % l.length]!)), [0, 0, 0] as Vec3), 0.5);
+}
+
+/**
+ * 軸ごとに、近い座標（WELD_M 以内、まとまりの幅 WELD_SPAN_M まで）を、まとまりの中でいちばん多く使われている値にそろえる。
+ * そろえた後に面積がなくなった面（細い面取り・薄い板の縁）は捨て、面の向きは頂点から求め直す（わずかに傾いた面も軸にそろう）
+ */
+function weldFaces(faces: Face[]): Face[] {
+  const maps = [0, 1, 2].map((k) => {
+    const counts = new Map<number, number>();
+    for (const f of faces) for (const l of f.loops) for (const p of l) counts.set(p[k]!, (counts.get(p[k]!) ?? 0) + 1);
+    const values = [...counts.keys()].sort((a, b) => a - b);
+    const to = new Map<number, number>();
+    let group: number[] = [];
+    const flush = (): void => {
+      const best = group.reduce((b, v) => (counts.get(v)! > counts.get(b)! ? v : b), group[0]!);
+      for (const v of group) to.set(v, best);
+      group = [];
+    };
+    for (const v of values) {
+      if (group.length && (v - group[group.length - 1]! > WELD_M || v - group[0]! > WELD_SPAN_M)) flush();
+      group.push(v);
+    }
+    if (group.length) flush();
+    return to;
+  });
+  const out: Face[] = [];
+  for (const f of faces) {
+    const loops = f.loops.map((l) => l.map((p) => [0, 1, 2].map((k) => maps[k]!.get(p[k]!)!) as Vec3));
+    const outer = areaVector(loops[0]!);
+    if (len(outer) - loops.slice(1).reduce((a, h) => a + len(areaVector(h)), 0) < MIN_AREA_M2) continue;
+    const normal = norm(dot(outer, f.normal) < 0 ? mul(outer, -1) : outer);
+    out.push({ loops, normal });
+  }
+  return out;
+}
+
 /** 部屋の内側を向く向きから、面の番号（0〜5）を決める */
 function faceOf(inward: Vec3): number {
   const ax = [Math.abs(inward[0]), Math.abs(inward[1]), Math.abs(inward[2])];
@@ -239,10 +290,35 @@ function faceOf(inward: Vec3): number {
   return k * 2 + (negative ? 0 : 1);
 }
 
+/**
+ * 細い面（幅か高さが MIN_BOUNDARY_SIZE_M 未満。くぼみの入口の縁・スクリーンの枠など）で、外枠の平面の上にないものは、
+ * 接している面のうち外枠の面（0〜5）の番号を受け継ぐ（接している面積がいちばん大きい番号）。受け継いだ面にさらに接する細い面にも、順に伝える。
+ * 隣の壁がガラス・窓なら縁もガラス・窓になり、白い縁だけが浮いて見えないようにする。どこにも接していない細い面は、部屋の中の物のまま
+ */
+function adoptNeighbours(prims: RoomPrim[]): void {
+  const corners = (p: RoomPrim): Vec3[] => (p.tri ? [p.o, add(p.o, p.u), add(p.o, p.v)] : [p.o, add(p.o, p.u), add(p.o, p.v), add(p.o, add(p.u, p.v))]);
+  const boxes = prims.map((p) => bounds(corners(p)));
+  const area = (p: RoomPrim): number => len(cross(p.u, p.v)) * (p.tri ? 0.5 : 1);
+  const touch = (a: number, b: number): boolean => [0, 1, 2].every((k) =>
+    boxes[a]!.min[k]! <= boxes[b]!.max[k]! + BOUNDARY_TOL_M / 2 && boxes[b]!.min[k]! <= boxes[a]!.max[k]! + BOUNDARY_TOL_M / 2);
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    prims.forEach((p, i) => {
+      if (p.face < 8 || Math.min(len(p.u), len(p.v)) >= MIN_BOUNDARY_SIZE_M) return;
+      const sums = new Map<number, number>();
+      prims.forEach((q, j) => { if (j !== i && q.face < 8 && touch(i, j)) sums.set(q.face, (sums.get(q.face) ?? 0) + area(q)); });
+      if (sums.size === 0) return;
+      p.face = [...sums].reduce((b, e) => (e[1] > b[1] ? e : b))[0];
+      changed = true;
+    });
+    if (!changed) break;
+  }
+}
+
 /** STEP の文字列から、部屋の面の一覧を作る */
 export function roomMeshFromStep(text: string): RoomMesh {
   const warnings: string[] = [];
-  const faces = readFaces(text, warnings);
+  const faces = readFaces(text, warnings).filter((f) => len(areaVector(f.loops[0]!)) >= MIN_AREA_M2);
   if (faces.length === 0) throw new Error('平らな面が見つかりません');
 
   // 立体の体積（面ごとの「平面までの距離 × 面積 / 3」の和）が、囲む直方体の半分より小さければ、壁に厚みのある中が空洞の立体。
@@ -261,9 +337,25 @@ export function roomMeshFromStep(text: string): RoomMesh {
     const plane = f.normal[k]! > 0 ? all.max[k]! : all.min[k]!;
     return Math.abs(f.normal[k]!) > 0.99 && f.loops[0]!.every((p) => Math.abs(p[k]! - plane) < 1e-5);
   };
-  const room = hollow ? faces.filter((f) => !isOuter(f)) : faces;
+  let room = weldFaces(hollow ? faces.filter((f) => !isOuter(f)) : faces);
   const flip = hollow ? 1 : -1;
   if (room.length === 0) throw new Error('部屋の内側の面が見つかりません');
+
+  // 床に開いた穴の下のくぼみ（ピット）は、水盤として扱う：穴のある上向きの床の高さを床にし、それより下にある面（くぼみの壁・底）は使わない。
+  // 穴の所は外枠の床（水盤）になる。くぼみの深さは水盤の深さに使う
+  const ys = (f: Face): number[] => f.loops.flatMap((l) => l.map((p) => p[1]));
+  let pitDepthM = 0;
+  let pit: Face[] = [];
+  for (const fl of room.filter((f) => f.loops.length > 1 && mul(f.normal, flip)[1] > 0.99)) {
+    const y = fl.loops[0]![0]![1];
+    const below = room.filter((f) => Math.max(...ys(f)) <= y + 1e-6 && Math.min(...ys(f)) < y - 1e-6);
+    if (!below.some((f) => mul(f.normal, flip)[1] > 0.99)) continue;
+    const depth = y - Math.min(...below.flatMap(ys));
+    if (depth <= pitDepthM) continue;
+    pitDepthM = depth;
+    pit = below;
+    room = room.filter((f) => !below.includes(f));
+  }
 
   // 部屋の内側の範囲に合わせてずらす（x は中央、床を 0、手前を 0）
   const inner = bounds(room.flatMap((f) => f.loops.flat()));
@@ -274,6 +366,8 @@ export function roomMeshFromStep(text: string): RoomMesh {
   const planes = [hi[0], lo[0], hi[1], lo[1], hi[2], lo[2]];
 
   const prims: RoomPrim[] = [];
+  // 同じ所に重なる面（薄い板をそろえてできた、壁と同じ面など）は 1 枚にする
+  const seen = new Set<string>();
   for (const f of room) {
     const inward = mul(f.normal, flip);
     const dir = faceOf(inward);
@@ -281,14 +375,20 @@ export function roomMeshFromStep(text: string): RoomMesh {
     for (const piece of splitFace({ loops: f.loops.map((l) => l.map((p) => add(p, shift))), normal: inward }, warnings)) {
       const corners = piece.tri ? [piece.o, add(piece.o, piece.u), add(piece.o, piece.v)]
         : [piece.o, add(piece.o, piece.u), add(piece.o, piece.v), add(piece.o, add(piece.u, piece.v))];
+      const key = [dir, ...corners.map((p) => p.map((c) => c.toFixed(4)).join(',')).sort()].join('|');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (pitDepthM > 0 && corners.every((p) => p[1] <= POOL_RIM_M)) continue;
       const onPlane = corners.every((p) => Math.abs(p[axis]! - planes[dir]!) <= BOUNDARY_TOL_M);
-      const wide = Math.min(len(piece.u), len(piece.v)) >= MIN_BOUNDARY_SIZE_M;
-      prims.push({ ...piece, face: onPlane && wide ? dir : dir + 8 });
+      prims.push({ ...piece, face: onPlane ? dir : dir + 8 });
     }
   }
+  adoptNeighbours(prims);
   if (prims.length > MAX_ROOM_PRIMS) {
     warnings.push(`面が多すぎるので、${MAX_ROOM_PRIMS} 枚までを使っています（全部で ${prims.length} 枚）`);
     prims.length = MAX_ROOM_PRIMS;
   }
-  return { size, prims, warnings: [...new Set(warnings)] };
+  const pb = pit.length ? bounds(pit.flatMap((f) => f.loops.flat()).map((p) => add(p, shift))) : null;
+  const pitRect: RoomMesh['pitRect'] = pb ? [pb.min[0], pb.max[0], pb.min[2], pb.max[2]] : null;
+  return { size, prims, warnings: [...new Set(warnings)], pitDepthM, pitRect };
 }

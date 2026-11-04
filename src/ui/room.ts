@@ -18,6 +18,7 @@ import { shareRoomSettings } from '../room/live-share.ts';
 import { ROOM_MODELS, roomMesh } from '../room/room-models.ts';
 import { ROOM_TEXTURES } from '../room/texture-files.ts';
 import { mountTimeControls } from './time-controls.ts';
+import { DAY_KIND_LABEL, WEATHER_MODES, type Weather, type WeatherMode, madeWeather } from '../weather.ts';
 
 /**
  * room モードを開いたときの既定値（URL で上書きできる）。時刻は現在時刻、窓の位置は天窓（src/main.ts）
@@ -223,9 +224,10 @@ export function mountRoomUi(
   const fr = gui.addFolder('部屋');
   // 部屋の形（読み込める STEP があるときだけ出す）。変えたら部屋を作り直す
   const shapeInfo = { text: '' };
+  let applyPit = (): void => {};
   const showShape = (): void => {
     const m = roomMesh(shape.id);
-    shapeInfo.text = !m ? '四角い部屋（寸法は下の値）' : `面 ${m.prims.length} 枚・幅 ${m.size.widthM.toFixed(3)} × 奥行き ${m.size.depthM.toFixed(3)} × 高さ ${m.size.heightM.toFixed(3)} m${m.warnings.length ? `。${m.warnings.join('。')}` : ''}`;
+    shapeInfo.text = !m ? '四角い部屋（寸法は下の値）' : `面 ${m.prims.length} 枚・幅 ${m.size.widthM.toFixed(3)} × 奥行き ${m.size.depthM.toFixed(3)} × 高さ ${m.size.heightM.toFixed(3)} m${m.pitDepthM ? `。床の穴（深さ ${m.pitDepthM.toFixed(3)} m）は水盤として描く` : ''}${m.warnings.length ? `。${m.warnings.join('。')}` : ''}`;
     for (const c of dimControls) c.show(!m).updateDisplay();
   };
   const dimControls: { show(v: boolean): { updateDisplay(): void } }[] = [];
@@ -235,6 +237,10 @@ export function mountRoomUi(
     fr.add(shape, 'id', options).name('部屋の形').onChange(() => {
       if (!roomMesh(shape.id)) shape.id = 'box';
       settings.roomModel = shape.id;
+      // 床に穴（くぼみ）のある形を選んだら、水盤をオンにする（深さは applyPit でくぼみの深さにする）
+      if (roomMesh(shape.id)?.pitDepthM) settings.pool = true;
+      applyPit();
+      for (const c of gui.controllersRecursive()) c.updateDisplay();
       fitShape();
       showShape();
       roomChanged();
@@ -278,6 +284,9 @@ export function mountRoomUi(
     location: locState.id,
     roomModel: shape.id,
     clouds: on('clouds', r0.clouds), cloudShadow: on('cloudShadow', r0.cloudShadow),
+    // ?glintCloud=0 で、海・水盤に映るきらめきを雲で弱めない。?glintCloud=0.5 で弱まり方を半分に
+    glintCloud: q.has('glintCloud') ? q.get('glintCloud') !== '0' : r0.glintCloud,
+    glintCloudK: q.has('glintCloud') && Number(q.get('glintCloud')) > 0 && Number(q.get('glintCloud')) < 1 ? Number(q.get('glintCloud')) : r0.glintCloudK,
     screen: q.has('screen') ? q.get('screen') !== '0' : r0.screen,
     // ?moon=0 で月明かりを消して開く
     // ?moonPhase=180（位相角）/ none（月が出ていない）/ full・new / real で満ち欠けを試す。?moonMode がなければ、試せる置き方（realSky）にする
@@ -556,7 +565,14 @@ export function mountRoomUi(
   fw.add(settings, 'pool').name('床の水盤');
   fw.add(settings, 'poolReflect').name('床の水盤で跳ね返った光（壁・天井の揺らぎ）');
   fw.add(settings, 'waveAmp', 0, 3, 0.05).name('波の強さ');
-  fw.add(settings, 'poolDepthM', 0.02, 1.5, 0.01).name('水盤の深さ（m）');
+  const depthCtl = fw.add(settings, 'poolDepthM', 0.02, 1.5, 0.001).name('水盤の深さ（m）');
+  // 床に穴（くぼみ）のある形（STEP）では、水盤の深さはくぼみの深さ（データのまま）にして、スライダーでは変えない
+  applyPit = (): void => {
+    const pit = roomMesh(shape.id)?.pitDepthM ?? 0;
+    if (pit > 0) settings.poolDepthM = pit;
+    depthCtl.enable(pit <= 0).name(pit > 0 ? '水盤の深さ（m、STEP のくぼみのまま）' : '水盤の深さ（m）').updateDisplay();
+  };
+  applyPit();
   fw.add(settings, 'seaLevelM', -5, 0, 0.05).name('窓の外の水面の高さ（床から m）');
   // 水盤と海をつなぐ：ガラスにした壁（右・左・手前・奥）の所でつながる。つなぐ間は、窓の外の水面の高さは床（水盤の水面）にそろう
   fw.add(settings, 'poolSea', { 'つながない': 'off', 'ガラスで仕切る（高さと水の色がつながる）': 'glass', '壁の下が開いている（海の波も入る）': 'open' }).name('水盤と窓の外の海をつなぐ（ガラスの壁の所）');
@@ -584,10 +600,44 @@ export function mountRoomUi(
   fc.add(settings, 'cloudShadow').name('雲が日差しをさえぎる（雲の影）');
   fc.add(settings, 'cloudAmount', 0, 1, 0.01).name('雲の量');
   fc.add(settings, 'cloudOpacity', 0, 1, 0.01).name('雲の厚さ（さえぎる割合）');
+  fc.add(settings, 'glintCloud').name('海・水盤に映るきらめきを雲で弱める');
+  fc.add(settings, 'glintCloudK', 0, 1, 0.05).name('きらめきを弱める度合い（1 で雲のとおり）');
   fc.add(settings, 'cloudSizeM', 100, 5000, 10).name('雲のかたまりの大きさ（m）');
   fc.add(settings, 'cloudHeightM', 300, 6000, 50).name('雲の高さ（m）');
   fc.add(settings, 'windMS', 0, 200, 1).name('雲の流れる速さ（m/s）');
   fc.add(settings, 'windFromDeg', 0, 360, 1).name('風が吹いてくる方位（度、北 0・東 90）');
+
+  // 作った天気（試作）：観測データを使わず、日付・場所から計算した天気で、雲の量・厚さ・風を動かす（src/weather.ts。?weather=made、?weatherMode=weekday）
+  const made = { on: q.get('weather') === 'made', mode: oneOf(q.get('weatherMode') ?? '', WEATHER_MODES, 'random') as WeatherMode };
+  const fwx = gui.addFolder('作った天気（試作）');
+  // オンにしたときだけ、雲と雲の影をオンにする（そのあとは、雲の影などをパネルで切り替えられる）
+  const madeStart = (): void => { if (!made.on) return; settings.clouds = true; settings.cloudShadow = true; fc.controllers.forEach((c) => c.updateDisplay()); };
+  fwx.add(made, 'on').name('作った天気で雲・風を動かす').onChange(madeStart);
+  madeStart();
+  fwx.add(made, 'mode', { '日ごとにランダム（前の日と同じ型にしない）': 'random', '季節ごとに曜日で決める': 'weekday' }).name('日ごとの天気の選び方');
+  let madeNow: Weather | null = null;
+  let madeAt = -Infinity;
+  // 地上の天気を、雲の設定に移す。雲の高さの風は地上より強いので、地上の風速を 4 倍して 10 m/s 足す
+  const applyMade = (): void => {
+    const t = performance.now();
+    if (!made.on) { madeNow = null; return; }
+    if (t - madeAt < 500) return;
+    madeAt = t;
+    const lc = clock.local();
+    const offset = Math.round((Date.UTC(lc.y, lc.mo, lc.d, 0, lc.min) - Math.floor(clock.utcMs / 60000) * 60000) / 60000);
+    const loc = pickLoc(locState.id);
+    const w = madeWeather({ ...lc, latitude: loc?.latitude ?? 35.69, longitude: loc?.longitude ?? 139.78, utcOffsetMinutes: offset }, made.mode);
+    madeNow = w;
+    // 雲の量 1（パネルの上限）でも雲の切れ間が少し残るので、雲量 90% から上は量を 1 より大きくして空を覆い切る
+    const c = w.cloud / 100;
+    // 細かく刻んで、値が少し変わるたびに照り返しの計算を追い直さないようにする
+    const q2 = (v: number): number => Math.round(v * 200) / 200;
+    settings.cloudAmount = q2(c < 0.9 ? c : c + (c - 0.9) * 4);
+    settings.cloudOpacity = q2(Math.min(0.98, 0.45 + 0.4 * Math.max(0, (w.cloud - 40) / 60) + (w.rain1h > 0 ? 0.13 : 0)));
+    settings.windMS = Math.min(200, Math.round(w.windMS * 4 + 10));
+    settings.windFromDeg = Math.round(w.windFromDeg);
+    fc.controllers.forEach((c) => c.updateDisplay());
+  };
 
   // スクリーン：visuals の映像を、奥の壁のスクリーンに投影したように映す（調整値は config/visuals.json の保存値）
   const fs = gui.addFolder('スクリーン');
@@ -950,6 +1000,7 @@ export function mountRoomUi(
     updateStatus(s: SolarState, lit: number, samples: number, backend: Backend, size: { width: number; height: number }, spotOn: number, fps: number, fpsLimit: number, moonOn: number, moonPos: MoonPosition | null = null): void {
       const realMoon = mn.mode === 'real' || mn.mode === 'realFull' || mn.mode === 'realSky' || mn.mode === 'realFloor';
       const { sun, light } = s;
+      applyMade();
       const windowText = openingsText(openings, room);
       statusEl.textContent = [
         `FPS ${fps.toFixed(1)}（1 フレーム ${(1000 / Math.max(1, fps)).toFixed(1)} ms）${fpsLimit > 0 ? `  上限 ${fpsLimit}fps${fps < fpsLimit - 3 ? '  ※ 上限に届いていない' : ''}` : fps < 55 ? '  ※ 60fps に届いていない' : ''}`,
@@ -961,6 +1012,7 @@ export function mountRoomUi(
         ...(state.side === configSide ? [] : [`※ 窓の位置は room モードだけの切り替え（設定は${WINDOW_SIDE_LABEL[configSide]}）`]),
         ...(sameAsConfig() || state.side === 'ceiling-left' ? [] : ['※ 窓の大きさは room モードだけの変更（設定ファイルは変わらない）']),
         ...(state.side === 'ceiling' && !openings.right && (settings.seaView || settings.seaRipples) ? ['※ 窓の外の海・水面の反射は、壁の窓のときだけ効く'] : []),
+        ...(madeNow ? [`作った天気  ${DAY_KIND_LABEL[madeNow.kind]}  ${madeNow.tempC.toFixed(1)}℃  湿度 ${Math.round(madeNow.humidity)}%  雲量 ${Math.round(madeNow.cloud)}%  風 ${madeNow.windMS.toFixed(1)} m/s（${Math.round(madeNow.windFromDeg)}° から）  雨 ${madeNow.rain1h.toFixed(1)} mm/時`] : []),
         ...(settings.screen ? [`スクリーン  ${findScene(screen.id).label}`] : []),
         `ライト  ${spot.mode === 'off' ? '消す' : spotOn <= 0 ? '消えている（太陽が出ている）' : `点いている ${Math.round(spotOn * 100)}%`}`,
         `月明かり  ${!mn.on ? '消す' : moonOn > 0 ? `点いている ${Math.round(moonOn * 100)}%` : realMoon && moonPos && moonPos.altitude <= 0 && s.sun.altitude <= 0 ? '消えている（月が出ていない）' : '消えている（太陽が出ている）'}`,
@@ -1122,7 +1174,7 @@ export function codeDefaults(room: RoomGeometry, configWindow: WindowGeometry) {
       // 面に貼る画像：既定はどの面も貼らない
       textures: Object.fromEntries(TEX_SURFACES.map((g) => [g, { image: 'none', sizeM: 1, gain: 1 }])) as Record<TexSurface, SurfaceTexture>,
       seaWindMS: 6, seaWaveScale: 1, seaRoughness: 0.004, seaScatter: 0.6, seaHazeM: 600, seaHorizon: 'flat' as SeaHorizon, poolSea: 'off' as PoolSea, poolSeaReachM: 2,
-      clouds: false, cloudShadow: ROOM_DEFAULTS.cloudShadow as boolean, cloudAmount: 0.45, cloudOpacity: 0.8,
+      clouds: false, cloudShadow: ROOM_DEFAULTS.cloudShadow as boolean, cloudAmount: 0.45, cloudOpacity: 0.8, glintCloud: true, glintCloudK: 1,
       cloudSizeM: 1500, cloudHeightM: 1500, windMS: 30, windFromDeg: 270,
       screenArea: false, screen: false, screenGain: 0.6,
       prism: { ...PRISM_DEFAULTS, streaks: { ...PRISM_DEFAULTS.streaks }, hung: { ...PRISM_DEFAULTS.hung }, panel: { ...PRISM_DEFAULTS.panel }, beams: { ...PRISM_DEFAULTS.beams }, waves: { ...PRISM_DEFAULTS.waves }, organic: { ...PRISM_DEFAULTS.organic }, blobs: { ...PRISM_DEFAULTS.blobs }, shimmer: { ...PRISM_DEFAULTS.shimmer, palette: [...PRISM_DEFAULTS.shimmer.palette] } },

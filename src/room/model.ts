@@ -113,6 +113,10 @@ export interface RoomRenderSettings {
   /** 雲の量（0〜1）・厚さ（日差しをさえぎる割合 0〜1） */
   cloudAmount: number;
   cloudOpacity: number;
+  /** 海・水盤に映る太陽と月のきらめきを、雲で弱める。オフにすると、雲が太陽や月にかかっても、映るきらめきはそのまま（空の雲・日差しの影は今までどおり） */
+  glintCloud: boolean;
+  /** 弱める度合い（0〜1。1 で雲の厚さのとおり、0.5 で弱まり方が半分） */
+  glintCloudK: number;
   /** 雲のかたまりの大きさ（m）・高さ（m） */
   cloudSizeM: number;
   cloudHeightM: number;
