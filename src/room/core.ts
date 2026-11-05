@@ -11,6 +11,24 @@ import { MAX_ROOM_PRIMS, type RoomMesh, type RoomPrim, type Vec3 } from './step.
 import { MAX_TEXTURES, type TexturePixels, texturePixels } from './textures.ts';
 import { OCEAN_CASCADES, OCEAN_LODS, type OceanSpectrum, buildOceanSpectrum } from './ocean.ts';
 import { wavePhases } from './water.ts';
+import { type FishArea, FishMotion, fishMatrix, fishModel } from './fish.ts';
+import type { LoadedModel } from './model-load.ts';
+import { plantMatrix, plantModel } from './plants.ts';
+
+/** 画面に出す段階の前に描く物（水盤の魚・植物） */
+export interface DrawObject {
+  model: LoadedModel;
+  /** 形を置く行列（4×4、列ごと） */
+  matrix: number[];
+  /** 0 = 魚（体をくねらせる）、1 = 動かない物 */
+  kind: 0 | 1;
+  /** 日差しのつやの強さ */
+  spec: number;
+  /** 裏からも表として明るさを求める（葉のような薄い面） */
+  twoSided: boolean;
+}
+/** 一度に描ける物の数（魚 1 ＋ 植物 4） */
+export const MAX_DRAW_OBJECTS = 5;
 
 // palette.ts の色は sRGB 表記の 0〜1。光の計算は線形の値で行う
 const linear = (c: RGB): THREE.Vector3 => {
@@ -169,6 +187,12 @@ export class RoomCore {
   readonly causOn = { value: 0 };
   /** 今使う面の画像（描き方の側が、key が変わったら GPU に送り直す） */
   textures: TextureSet = { key: '', ids: [], pixels: [] };
+  /** 水盤を泳ぐ魚のモデル。出さないときは null */
+  fish: LoadedModel | null = null;
+  /** 画面に出す段階の前に描く物（水盤の魚・植物）。描き方の側が、モデルの id ごとに形と画像を GPU に送る */
+  objects: DrawObject[] = [];
+  /** 魚の動き（パネルの「今はねる」・状態表示からも使う） */
+  readonly fishMotion = new FishMotion();
 
   private readonly facingAzimuth: number;
   private readonly winRect = new THREE.Vector4();
@@ -263,6 +287,13 @@ export class RoomCore {
       uPoolSeaReach: { value: 2 },                               // 海の波が部屋に入る距離（m）
       uPoolDepth: { value: 0.3 },
       uPoolRect: { value: new THREE.Vector4(-1e4, 1e4, -1e4, 1e4) }, // 水盤のくぼみの壁（x0, x1, z0, z1）。STEP の床の穴のときだけ。四角い部屋では遠くに置いて当たらない
+      uObjOn: { value: 0 },                                      // 1 = 水盤の魚・植物を描く（画面に出す段階の前に描いた画像を読む）
+      uObjDepth: { value: 0.3 },                                 // 水の中の物の深さの目安（m。波で揺れて見える分のずれに使う）
+      uFishOn: { value: 0 },                                     // 1 = 水盤に魚がいる（src/room/fish.ts。はねた所の波紋）
+      uFishSwim: { value: new THREE.Vector4() },                 // 尾を振る位相（rad）・振れ幅の倍率
+      uFishArea: { value: new THREE.Vector4(-1, 1, -1, 1) },     // 魚・植物の影の画像が覆う水盤の四角（x0, x1, z0, z1）
+      uFishRip0: { value: new THREE.Vector4(0, 0, -1, 0) },      // 水しぶきの波紋（x, z, 起きてからの秒数（負ならなし）, 強さ）
+      uFishRip1: { value: new THREE.Vector4(0, 0, -1, 0) },
       uWaveAmp: { value: 1 },
       uPOOLPh: { value: phases.pool },
       uSEAPh: { value: phases.sea },
@@ -878,6 +909,7 @@ export class RoomCore {
     s.uPoolDepth.value = settings.poolDepthM;
     // 水盤を海とつなぐ：つながる面（ガラスの壁）がなければ、つながない
     s.uPoolSeaMask.value = poolSeaMask(settings);
+    this.updateObjects(settings, now);
     s.uPoolSea.value = s.uPoolSeaMask.value ? (settings.poolSea === 'open' ? 2 : 1) : 0;
     s.uPoolSeaReach.value = Math.max(0.1, settings.poolSeaReachM);
     this.causOn.value = settings.pool || (settings.seaRipples && windowSide !== 'ceiling') ? 1 : 0;
@@ -936,6 +968,47 @@ export class RoomCore {
     this.display.uViewProj.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
 
     return { caustics: this.causticPasses(sunDir, sunOn, settings), screen, trace };
+  }
+
+  /**
+   * 水盤の魚と植物：魚は泳ぐ範囲（くぼみがあればくぼみ、なければ床ぜんたい）で動かし、置く行列・尾の動き・波紋を値にする。
+   * 植物は、水盤の中なら底、外なら床に置く。どちらも描く物の一覧（objects）に入れる
+   */
+  private updateObjects(settings: RoomRenderSettings, now: number): void {
+    const s = this.shared;
+    const f = settings.fish;
+    const pr = s.uPoolRect.value;
+    const { widthM: W, depthM: D } = this.room;
+    const area: FishArea = pr.x > -1e3
+      ? { x0: pr.x, x1: pr.y, z0: pr.z, z1: pr.w, depth: settings.poolDepthM }
+      : { x0: -W / 2, x1: W / 2, z0: -D, z1: 0, depth: settings.poolDepthM };
+    s.uFishArea.value.set(area.x0, area.x1, area.z0, area.z1);
+    const objects: DrawObject[] = [];
+    for (const p of settings.plants) {
+      if (!p.on) continue;
+      const pm = plantModel(p.model);
+      if (!pm) continue;
+      const inPool = settings.pool && p.x > area.x0 && p.x < area.x1 && p.z > area.z0 && p.z < area.z1;
+      objects.push({ model: pm.model, matrix: plantMatrix(p, pm.box, inPool ? -settings.poolDepthM : 0), kind: 1, spec: 0.04, twoSided: true });
+    }
+    this.fish = f.on && settings.pool ? fishModel(f.model) : null;
+    s.uFishOn.value = this.fish ? 1 : 0;
+    s.uObjDepth.value = settings.poolDepthM * 0.5;
+    this.objects = objects;
+    s.uObjOn.value = objects.length ? 1 : 0;
+    if (!this.fish) return;
+    // 浅い水盤では、底や水面から体が出ないよう、魚を水盤の深さの 1.6 倍までの長さにする（体の高さはひれを入れて長さの約半分）
+    const fl = { ...f, lengthM: Math.min(f.lengthM, settings.poolDepthM * 1.6) };
+    const pose = this.fishMotion.step(now, area, fl);
+    objects.unshift({ model: this.fish, matrix: fishMatrix(pose, fl.lengthM), kind: 0, spec: 0.25, twoSided: false });
+    s.uObjOn.value = 1;
+    s.uObjDepth.value = Math.max(0.05, -pose.pos[1]);
+    s.uFishSwim.value.set(pose.swimPhase, pose.beat, 0, 0);
+    const rips = this.fishMotion.splashes.filter((sp) => now - sp.t < 8);
+    [s.uFishRip0, s.uFishRip1].forEach((u, i) => {
+      const r = rips[i];
+      u.value.set(r?.x ?? 0, r?.z ?? 0, r ? now - r.t : -1, r?.strength ?? 0);
+    });
   }
 
   /** 面に貼る画像：使う画像を読み込み（読み終えるまでは貼らない）、面のまとまりごとに画像の束の何枚目かを決める */

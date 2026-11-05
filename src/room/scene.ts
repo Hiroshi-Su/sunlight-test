@@ -318,5 +318,11 @@ export function createRoomScene(
     get moonOn(): number { return core.moonOn; },
     /** 灯台の光の帯が部屋を向いている度合い（0〜1） */
     get lighthouseFacing(): number { return core.lighthouseFacing; },
+    /** 水盤の魚を今すぐはねさせる */
+    fishJump(): void { core.fishMotion.jumpNow(); },
+    /** 水盤の魚の、次にはねるまでの秒数（魚がいなければ null） */
+    get fishToJump(): number | null { return core.fish ? core.fishMotion.secondsToJump() : null; },
+    /** 水盤の魚の真ん中の位置（m。y は水面から。魚がいなければ null） */
+    get fishPos(): [number, number, number] | null { return core.fish ? core.fishMotion.last?.pos ?? null : null; },
   };
 }

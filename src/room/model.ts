@@ -5,6 +5,8 @@ import type { ParamValues, WindowSide } from '../config.ts';
 import type { RGB } from '../palette.ts';
 import type { SceneDef, SceneInput } from '../scenes/types.ts';
 import type { SolarState } from '../solar.ts';
+import type { FishSettings } from './fish.ts';
+import type { PlantSettings } from './plants.ts';
 
 export interface RoomGeometry {
   widthM: number;
@@ -139,6 +141,10 @@ export interface RoomRenderSettings {
   moon: MoonSettings;
   /** 灯台の光（夜に、沖の灯台の光の帯が海の上を水平に回る） */
   lighthouse: LighthouseSettings;
+  /** 水盤を泳ぐ魚（src/room/fish.ts） */
+  fish: FishSettings;
+  /** 水盤に置く植物（最大 4 つ。src/room/plants.ts） */
+  plants: PlantSettings[];
   /** 軽くする方法を試すための切り替え（既定は今までの計算。docs/hardware.md 5.7 節） */
   perf: PerfSettings;
 }

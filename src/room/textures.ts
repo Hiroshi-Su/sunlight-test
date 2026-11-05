@@ -27,12 +27,17 @@ export interface TexturePixels {
 const cache = new Map<string, TexturePixels | 'loading' | 'error'>();
 
 async function load(t: RoomTexture): Promise<TexturePixels> {
-  const img = await createImageBitmap(await (await fetch(t.url)).blob());
+  return imagePixels(await (await fetch(t.url)).blob(), TEX_SIZE);
+}
+
+/** 画像を size 四方に引き伸ばし、1 画素までの縮小の段を作る（水盤の魚の模様にも使う） */
+export async function imagePixels(blob: Blob, top: number): Promise<TexturePixels> {
+  const img = await createImageBitmap(blob);
   const aspect = img.height / img.width;
   const levels: Uint8ClampedArray[] = [];
   // 半分ずつ縮める（1 段前の画像から縮めると、毎回元の画像から縮めるより平均に近い）
   let src: CanvasImageSource = img;
-  for (let size = TEX_SIZE; size >= 1; size >>= 1) {
+  for (let size = top; size >= 1; size >>= 1) {
     const c = new OffscreenCanvas(size, size);
     const ctx = c.getContext('2d', { willReadFrequently: true })!;
     ctx.imageSmoothingQuality = 'high';

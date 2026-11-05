@@ -17,6 +17,10 @@ import { type RoomSettingsFile, mergeKnown, oneOf } from '../room/settings-file.
 import { shareRoomSettings } from '../room/live-share.ts';
 import { ROOM_MODELS, roomMesh } from '../room/room-models.ts';
 import { ROOM_TEXTURES } from '../room/texture-files.ts';
+import { FISH_DEFAULTS } from '../room/fish.ts';
+import { FISH_MODELS } from '../room/fish-files.ts';
+import { defaultPlants } from '../room/plants.ts';
+import { PLANT_MODELS } from '../room/plant-files.ts';
 import { mountTimeControls } from './time-controls.ts';
 import { DAY_KIND_LABEL, WEATHER_MODES, type Weather, type WeatherMode, madeWeather } from '../weather.ts';
 
@@ -129,6 +133,12 @@ export interface RoomUiHooks {
   locations?: RoomLocation[];
   /** 場所を変えたとき */
   onLocation?(loc: RoomLocation): void;
+  /** 水盤の魚を今すぐはねさせる */
+  onFishJump?(): void;
+  /** 水盤の魚の、次にはねるまでの秒数（魚がいなければ null） */
+  fishToJump?(): number | null;
+  /** 水盤の魚の真ん中の位置（m。y は水面から。魚がいなければ null） */
+  fishPos?(): [number, number, number] | null;
 }
 
 /** room モードで選べる場所（太陽と月の計算に使う緯度経度） */
@@ -300,6 +310,10 @@ export function mountRoomUi(
     skyLook: oneOf(q.get('skyLook') ?? r0.skyLook, SKY_LOOKS, 'real'),
     // ?lighthouse=1（または night）で夜に灯台の光を点けて開く。always でいつも、0 で消す
     lighthouse: { ...r0.lighthouse, mode: lighthouseParam(q.get('lighthouse')) ?? oneOf(r0.lighthouse.mode, LIGHTHOUSE_MODES, 'off') },
+    // ?fish=1 で水盤に魚を泳がせて開く（?fishJump=20 ではねる間隔（秒）を変える）
+    fish: { ...r0.fish, on: on('fish', r0.fish.on), jumpEveryS: num('fishJump', r0.fish.jumpEveryS) },
+    // ?plant=1 で 1 つ目の植物を置いて開く
+    plants: r0.plants.map((p, i) => ({ ...p, on: i === 0 ? on('plant', p.on) : p.on })),
     // ?glass=right,back のように、ガラスの壁にする面を並べる（?glass=0 ですべて壁）
     // ガラスの仕様は面ごと。面ごとに保存する前のファイル（render.glassSpec が 1 つ）なら、その値を全部の面に使う。
     // URL：?glassSurface=swell（全部の面）・?glassSurface.right=swell（右の壁だけ）、?glassPrism=1・?glassPrism.back=1 も同じ
@@ -590,6 +604,29 @@ export function mountRoomUi(
   fw.add(settings, 'poolSea', { 'つながない': 'off', 'ガラスで仕切る（高さと水の色がつながる）': 'glass', '壁の下が開いている（海の波も入る）': 'open' }).name('水盤と窓の外の海をつなぐ（ガラスの壁の所）');
   fw.add(settings, 'poolSeaReachM', 0.2, 10, 0.1).name('海の波が部屋に入る距離（m、壁の下が開いているとき）');
   fw.add(settings, 'seaWaves', { 'FFT（海の波の統計から。WebGPU のとき）': 'fft', '正弦波 20 本（前の作り方）': 'sines' }).name('海の波の作り方').onChange(() => showSeaSplit());
+  // 水盤の魚：泳ぐ深さが変わり、ときどき水面からはねるので、水盤の深さが分かりやすい（src/private/models/ の glb。ないときは出ない）
+  const ffish = fw.addFolder('水盤の魚');
+  ffish.add(settings.fish, 'on').name(FISH_MODELS.length ? '水盤に魚を泳がせる（床の水盤がオンのとき）' : '水盤に魚を泳がせる（src/private/models/ に glb がない）');
+  if (FISH_MODELS.length > 1) ffish.add(settings.fish, 'model', ['', ...FISH_MODELS.map((m) => m.id)]).name('モデル（空 = いちばん初めのもの）');
+  ffish.add(settings.fish, 'lengthM', 0.1, 1.5, 0.01).name('魚の長さ（m）');
+  ffish.add(settings.fish, 'speedMS', 0.05, 1.5, 0.01).name('泳ぐ速さ（m/s）');
+  ffish.add(settings.fish, 'jumpEveryS', 5, 900, 1).name('はねる間隔（秒）');
+  ffish.add(settings.fish, 'jumpHeightM', 0.05, 1.2, 0.01).name('はねる高さ（水面から m）');
+  ffish.add({ jump: () => hooks.onFishJump?.() }, 'jump').name('今はねる');
+  // 水盤に置く植物（src/private/plants/<名前>/ の glTF。ないときは出ない）。水盤の中なら底、外なら床に置く
+  const fplant = fw.addFolder('水盤の植物');
+  if (!PLANT_MODELS.length) fplant.add({ note: 'src/private/plants/<名前>/ に .gltf か .glb を置くと選べる' }, 'note').name('モデルがない').disable();
+  settings.plants.forEach((p, i) => {
+    const f = fplant.addFolder(`植物 ${i + 1}`);
+    f.add(p, 'on').name('置く');
+    if (PLANT_MODELS.length > 1) f.add(p, 'model', ['', ...PLANT_MODELS.map((m) => m.id)]).name('モデル（空 = いちばん初めのもの）');
+    f.add(p, 'x', -room.widthM / 2, room.widthM / 2, 0.01).name('左右の位置（m、真ん中 0・右が正）');
+    f.add(p, 'z', -room.depthM, 0, 0.01).name('奥行きの位置（m、手前の壁 0・奥が負）');
+    f.add(p, 'heightM', 0.1, 3, 0.01).name('高さ（m）');
+    f.add(p, 'rotDeg', 0, 360, 1).name('向き（度）');
+    f.add(p, 'liftM', 0, 2, 0.01).name('底（水盤の外では床）からの高さ（m、台に載せるとき）');
+    if (i > 0) f.close();
+  });
   fw.add(settings, 'seaCompare').name('正弦波の海と FFT の海を比べる（手前側：正弦波・奥側：FFT）').onChange(() => showSeaSplit());
   fw.add(settings, 'seaWindMS', 0.5, 20, 0.1).name('海の上の風速（m/s、FFT のとき）');
   fw.add(settings, 'seaWaveScale', 0, 3, 0.01).name('海の波の高さの倍率（FFT のとき）');
@@ -1026,6 +1063,13 @@ export function mountRoomUi(
         ...(state.side === 'ceiling' && !openings.right && (settings.seaView || settings.seaRipples) ? ['※ 窓の外の海・水面の反射は、壁の窓のときだけ効く'] : []),
         ...(madeNow ? [`作った天気  ${DAY_KIND_LABEL[madeNow.kind]}  ${madeNow.tempC.toFixed(1)}℃  湿度 ${Math.round(madeNow.humidity)}%  雲量 ${Math.round(madeNow.cloud)}%  風 ${madeNow.windMS.toFixed(1)} m/s（${Math.round(madeNow.windFromDeg)}° から）  雨 ${madeNow.rain1h.toFixed(1)} mm/時`] : []),
         ...(settings.screen ? [`スクリーン  ${findScene(screen.id).label}`] : []),
+        ...((): string[] => {
+          if (!settings.fish.on) return [];
+          const sec = hooks.fishToJump?.() ?? null;
+          if (sec === null) return [settings.pool ? '水盤の魚  読み込み中（または src/private/models/ に glb がない）' : '水盤の魚  床の水盤がオフなので出ない'];
+          const y = hooks.fishPos?.()?.[1] ?? 0;
+          return [`水盤の魚  ${y > 0 ? `水面から ${y.toFixed(2)} m 上` : `深さ ${(-y).toFixed(2)} m`}（水盤の深さ ${settings.poolDepthM.toFixed(2)} m）  ${sec <= 0 ? 'はねている' : `次にはねるまで ${Math.floor(sec / 60)} 分 ${Math.floor(sec % 60)} 秒`}`];
+        })(),
         `ライト  ${spot.mode === 'off' ? '消す' : spotOn <= 0 ? '消えている（太陽が出ている）' : `点いている ${Math.round(spotOn * 100)}%`}`,
         `月明かり  ${!mn.on ? '消す' : moonOn > 0 ? `点いている ${Math.round(moonOn * 100)}%` : realMoon && moonPos && moonPos.altitude <= 0 && s.sun.altitude <= 0 ? '消えている（月が出ていない）' : '消えている（太陽が出ている）'}`,
         ...(settings.lighthouse.mode === 'off' ? [] : [`灯台の光  ${lighthouseWeight(settings.lighthouse, s.sun.altitude) > 0 ? `点いている ${Math.round(lighthouseWeight(settings.lighthouse, s.sun.altitude) * 100)}%（1 周 ${settings.lighthouse.periodS} 秒）` : '消えている（太陽が出ている）'}`]),
@@ -1194,6 +1238,8 @@ export function codeDefaults(room: RoomGeometry, configWindow: WindowGeometry) {
       perf: { ...PERF_DEFAULTS },
       moon: { ...MOON_DEFAULTS, skyCurve: { ...MOON_DEFAULTS.skyCurve }, lightCurve: { ...MOON_DEFAULTS.lightCurve } },
       lighthouse: { ...LIGHTHOUSE_DEFAULTS },
+      fish: { ...FISH_DEFAULTS },
+      plants: defaultPlants(room.widthM, room.depthM),
     },
     screenScene: 'light-clouds',
     palette: defaultPalette() as PaletteTable,

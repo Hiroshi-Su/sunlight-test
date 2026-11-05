@@ -7,11 +7,12 @@ import * as THREE from 'three';
 import { type Layout, buildLayout, writeLayout } from '../gpu/layout.ts';
 import { FULLSCREEN_VS, FullscreenPipeline, type Gpu, MipGenerator, configureCanvas, textureCache } from '../gpu/webgpu.ts';
 import { WGSL_SIMPLEX3 } from '../scenes/shader.ts';
-import { CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type CausticPass, type RoomCore, type RoomFrame } from './core.ts';
+import { MAX_DRAW_OBJECTS, CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type CausticPass, type RoomCore, type RoomFrame } from './core.ts';
 import type { RoomRenderer } from './gl.ts';
 import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, type RoomScreenImage } from './model.ts';
 import { MAX_ROOM_PRIMS } from './step.ts';
 import { TEX_LEVELS, TEX_SIZE } from './textures.ts';
+import { MODEL_TEX_SIZE } from './model-load.ts';
 import { GpuOcean, OCEAN_LODS, OCEAN_N } from './ocean.ts';
 import { WATER_ABSORPTION, WATER_IOR, WATER_WGSL } from './water.ts';
 
@@ -19,6 +20,11 @@ const f3 = (n: number): string => n.toFixed(4);
 const ACCUM: GPUTextureFormat = 'rgba32float';
 const CAUSTIC: GPUTextureFormat = 'r16float';
 const SCREEN: GPUTextureFormat = 'rgba8unorm';
+/** 描く物ごとの値（置く行列 16 ＋ 4）の大きさと、動的なずらしの単位 */
+const OBJ_BYTES = 80;
+const OBJ_STRIDE = 256;
+/** 水盤の魚・植物の影の画像の大きさ（画素、水盤の四角を覆う） */
+export const FISH_SHADOW_SIZE = 1024;
 
 // ---- 全段階で共通の部分：部屋・窓・太陽・空・雲・水面、カメラの光線 ----
 const common = /* wgsl */ `
@@ -52,8 +58,28 @@ fn poolSeaInflow(p: vec2f) -> f32 {
 // 水盤の波（高さ・x・z の傾き）。壁の下が開いているときは、つながる面に近いほど海の波（正弦波）にする
 fn poolSurface(p: vec2f) -> vec3f {
   let k = poolSeaInflow(p);
-  if (k < 1e-3) { return poolWave(p); }
-  return mix(poolWave(p), seaSurface(p, 0.0).xyz, k);
+  if (k < 1e-3) { return poolWave(p) + fishRipple(p); }
+  return mix(poolWave(p), seaSurface(p, 0.0).xyz, k) + fishRipple(p);
+}
+// 魚がはねた所から広がる波紋（src/room/gl.ts と同じ）。vec3f(高さ, dh/dx, dh/dz)。輪は広がりながら弱まる
+fn fishRippleOne(p: vec2f, r: vec4f) -> vec3f {
+  if (r.z < 0.0 || r.w <= 0.0) { return vec3f(0.0); }
+  let d = p - r.xy;
+  let dist = length(d);
+  let R = 0.1 + 0.32 * r.z;  // 輪の半径（m）
+  let w = 0.05 + 0.04 * r.z; // 輪の幅（m）
+  let x = dist - R;
+  let env = exp(-x * x / (w * w));
+  if (env < 1e-4) { return vec3f(0.0); }
+  let k = 6.2832 / 0.06;     // 波長 6cm
+  let a = 0.004 * r.w * exp(-0.5 * r.z) / (1.0 + 4.0 * R);
+  let dh = a * env * (-2.0 * x / (w * w) * cos(k * x) - k * sin(k * x));
+  let dir = d / max(dist, 1e-4);
+  return vec3f(a * env * cos(k * x), dh * dir.x, dh * dir.y);
+}
+fn fishRipple(p: vec2f) -> vec3f {
+  if (u.uFishOn < 0.5) { return vec3f(0.0); }
+  return fishRippleOne(p, u.uFishRip0) + fishRippleOne(p, u.uFishRip1);
 }
 // 水の中を o から向き d に進む光線が、海とつながる面を抜けるまでの距離と、その面（抜けなければ距離 1e9）
 fn poolSeaWall(o: vec3f, d: vec3f) -> vec2f {
@@ -929,6 +955,49 @@ fn accumAt(q: vec2f) -> vec3f {
   return textureLoad(accumTex, t, 0).rgb;
 }
 
+// ---- 水盤の魚・植物（段階 2 の前に描いた画像を読む。src/room/gl.ts と同じ）----
+// objTex：物の直接の光（rgb）と、カメラからの道のり（a。水の中なら正、水の上なら負）。objAlb：物の色（rgb）と、物があるか（a）
+@group(1) @binding(0) var objTex: texture_2d<f32>;
+@group(1) @binding(1) var objAlb: texture_2d<f32>;
+@group(1) @binding(2) var objShadowTex: texture_2d<f32>;
+struct ObjHit { ok: bool, under: bool, dist: f32, direct: vec3f, alb: vec3f }
+// WebGL と同じ向きの画素の位置（左下が原点）で読む
+fn objLoad(q: vec2f) -> ObjHit {
+  let last = vec2i(textureDimensions(objTex)) - 1;
+  let t = clamp(vec2i(i32(floor(q.x)), i32(floor(u.uRes.y - q.y))), vec2i(0), last);
+  let a = textureLoad(objTex, t, 0);
+  let b = textureLoad(objAlb, t, 0);
+  return ObjHit(b.a > 0.5, a.w > 0.0, abs(a.w), a.rgb, b.rgb);
+}
+// 水面の点 p から屈折して水の中へ進む光線（rd）の先の物（魚・植物）：vec4f(物の明るさ, 水の中の道のり)。なければ道のり 1e9。
+// 物の画像は平らな水面で屈折した見え方で描いてあるので、波で曲がった分（平らな水面との向きの差 × 物までの道のり）だけずらして読む
+fn objUnder(p: vec3f, d: vec3f, rd: vec3f, ind: vec3f) -> vec4f {
+  let none = vec4f(0.0, 0.0, 0.0, 1e9);
+  if (u.uObjOn < 0.5) { return none; }
+  let rf = refract(d, vec3f(0.0, 1.0, 0.0), 1.0 / IOR);
+  let lw = u.uObjDepth / max(-rd.y, 0.2);
+  let c = u.uViewProj * vec4f(p + (rd - rf) * lw, 1.0);
+  if (c.w <= 0.0) { return none; }
+  let h = objLoad((c.xy / c.w * 0.5 + 0.5) * u.uRes);
+  if (!h.ok || !h.under) { return none; }
+  // 物に届くまわりの光は、水面で受ける照り返しの光を、物の深さ（水の中の道のり × 下向きの割合）までの吸収で弱めたもの
+  let w = max(h.dist - distance(u.uCamPos, p), 0.0);
+  return vec4f(h.direct + h.alb * ind * exp(-WATER_ABS * w * max(-rd.y, 0.1)), w);
+}
+// 水盤の底の点 b で、魚・植物の影が日差しをさえぎらない割合
+fn objShade(b: vec3f) -> f32 {
+  if (u.uObjOn < 0.5) { return 1.0; }
+  let a = u.uFishArea;
+  let uv = vec2f((b.x - a.x) / (a.y - a.x), 1.0 - (b.z - a.z) / (a.w - a.z));
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return 1.0; }
+  // 影の画像の画素の段が見えないよう、近くの 5 点でぼかす
+  let o = 1.5 / f32(textureDimensions(objShadowTex).x);
+  let sh = (2.0 * textureSampleLevel(objShadowTex, linearS, uv, 0.0).r
+    + textureSampleLevel(objShadowTex, linearS, uv + vec2f(o, o), 0.0).r + textureSampleLevel(objShadowTex, linearS, uv - vec2f(o, o), 0.0).r
+    + textureSampleLevel(objShadowTex, linearS, uv + vec2f(o, -o), 0.0).r + textureSampleLevel(objShadowTex, linearS, uv + vec2f(-o, o), 0.0).r) / 6.0;
+  return 1.0 - 0.85 * sh;
+}
+
 // 太陽の円盤の決まった 12 点から、窓を通って届く直射日光（影の縁のぼけは円盤の大きさで決まる）
 // ---- プリズム（画面に出す段階で足す光。src/room/gl.ts と同じ）----
 fn spectrum(t: f32) -> vec3f {
@@ -1393,11 +1462,11 @@ fn bottomSun(b: vec3f, fade: f32, edge: vec3f, flatSun: f32, inner: f32) -> vec3
 // （面の所で窓の外の海と波がそろう。光の網目の計算は FFT の画像を読めないので、正弦波の海で代える）
 fn poolSurfaceView(p: vec3f, d: vec3f) -> vec3f {
   let k = poolSeaInflow(p.xz);
-  if (k < 1e-3) { return poolWave(p.xz); }
+  if (k < 1e-3) { return poolWave(p.xz) + fishRipple(p.xz); }
   let fw = distance(u.uCamPos, p) * u.uPixAngle / sqrt(max(-d.y, 1e-3));
   var s: vec3f;
   if (u.uOceanOn > 0.5) { s = oceanSurface(p.xz, fw).xyz; } else { s = seaSurface(p.xz, fw).xyz; }
-  return mix(poolWave(p.xz), s, k);
+  return mix(poolWave(p.xz), s, k) + fishRipple(p.xz);
 }
 
 // 水盤のくぼみの壁（STEP の床の穴の壁。src/room/gl.ts と同じ）。o から d へ進んで壁に当たるまでの距離（w）と、壁の内向きの向き（xyz）。
@@ -1459,7 +1528,7 @@ fn poolRadiance(p: vec3f, d: vec3f, ind: vec3f) -> vec3f {
       inner = smoothstep(0.0, -0.15, pd);
     }
   }
-  var lb = texAlbedo(3, b, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
+  var lb = texAlbedo(3, b, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
   // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
   let pw = poolPitWall(p, rd);
   if (pw.w < tb) {
@@ -1473,6 +1542,9 @@ fn poolRadiance(p: vec3f, d: vec3f, ind: vec3f) -> vec3f {
     if (u.uPoolSea < 1.5) { deep *= u.uGlassTintF[i32(wall.y)]; }
     lb = deep;
   }
+  // 底・壁より手前に魚・植物があれば、その色（水の中の道のりの分、吸収される）
+  let fu = objUnder(p, d, rd, ind);
+  if (fu.w < min(tb, min(pw.w, wall.x))) { lb = fu.rgb * exp(-WATER_ABS * fu.w); }
   var rr = reflect(d, n);
   rr.y = abs(rr.y); // 海の波が入った急な波では、跳ね返りが下を向くことがある（窓の外の海と同じく、上へ折り返す）
   let o = vec3f(p.x, EPS, p.z);
@@ -1505,6 +1577,11 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
   if (!h.ok) { return OUTSIDE; }
   let lamp = spotLamp(u.uCamPos, h.dir, distance(u.uCamPos, h.p)); // ライトの器具そのもの
   if (lamp.x + lamp.y + lamp.z > 0.0) { return lamp; }
+  // 水面から上に出た魚（はねている間）・植物
+  if (u.uObjOn > 0.5) {
+    let fh = objLoad(q);
+    if (fh.ok && !fh.under && fh.dist < distance(u.uCamPos, h.p)) { return fh.direct + fh.alb * ind; }
+  }
   var f = h.face;
   var p = h.p;
   var d = h.dir;
@@ -1572,7 +1649,152 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
 `;
 
 /** テスト用：各段階の WGSL（値の名前がそろっているかを確かめる） */
-export const ROOM_WGSL = { caustic: causticShader, trace: traceShader, display: displayShader };
+// 魚の体のくねり・見える位置・光・影の位置（src/room/gl.ts の FISH_GLSL と同じ）
+const FISH_WGSL = /* wgsl */ `
+fn rot2(a: f32, v: vec2f) -> vec2f { let c = cos(a); let s = sin(a); return vec2f(c * v.x - s * v.y, s * v.x + c * v.y); }
+struct Bent { p: vec3f, n: vec3f }
+// 形は長さ 1・頭 +z・背 +y。body は尾 0〜頭 1。尾の側ほど大きく動く（mask）
+fn fishBend(p0: vec3f, n0: vec3f) -> Bent {
+  let t = u.uFishSwim.x;
+  let amp = u.uFishSwim.y;
+  let body = p0.z + 0.5;
+  let mask = smoothstep(0.3, 1.0, 1.0 - body);
+  var p = p0;
+  var n = n0;
+  // 横揺れ（体ぜんたいが左右に動く）と首振り（体ぜんたいが y 軸のまわりに少し回る）
+  p.x += cos(t) * 0.02 * amp;
+  let pv = cos(t) * 0.08 * amp;
+  let pxz = rot2(pv, p.xz);
+  let nxz = rot2(pv, n.xz);
+  p = vec3f(pxz.x, p.y, pxz.y);
+  n = vec3f(nxz.x, n.y, nxz.y);
+  // 頭から尾へ伝わる波と、ねじれ（尾の側だけ）
+  let ph = t + body * 3.0;
+  p.x += cos(ph) * mask * 0.1 * amp;
+  let tw = cos(ph) * 0.25 * amp * mask;
+  let pxy = rot2(tw, p.xy);
+  let nxy = rot2(tw, n.xy);
+  p = vec3f(pxy, p.z);
+  n = vec3f(nxy, n.z);
+  return Bent(p, n);
+}
+// 水の中の点 v が、平らな水面で屈折して見える位置（xyz）と、カメラから水面を通って v に届くまでの道のり（w）。
+// 水面で曲がる点は、屈折の法則（sinθ空気 = 屈折率 × sinθ水）を満たす所を二分法で探す
+fn fishApparent(v: vec3f) -> vec4f {
+  let c = u.uCamPos;
+  if (v.y >= 0.0 || c.y <= 0.0) { return vec4f(v, distance(c, v)); }
+  let dxz = v.xz - c.xz;
+  let R = length(dxz);
+  let h1 = c.y;
+  let h2 = -v.y;
+  var lo = 0.0;
+  var hi = R;
+  for (var k = 0; k < 20; k++) {
+    let x = 0.5 * (lo + hi);
+    let f = x / sqrt(x * x + h1 * h1) - IOR * (R - x) / sqrt((R - x) * (R - x) + h2 * h2);
+    if (f > 0.0) { hi = x; } else { lo = x; }
+  }
+  let x = 0.5 * (lo + hi);
+  let dir = select(vec2f(0.0), dxz / max(R, 1e-6), R > 1e-6);
+  let s = vec3f(c.x + dir.x * x, 0.0, c.z + dir.y * x);
+  let path = distance(c, s) + distance(s, v);
+  return vec4f(c + normalize(s - c) * path, path);
+}
+// 魚・植物の点 v（向き n、色 alb）が出す光：日差し（水の中では、水面で屈折し、深さの分だけ吸収される）・まわりの照明・ライト。
+// 日差しの照り返し（つや）を gloss の強さで足す（銀色の魚の体）
+fn fishLight(v: vec3f, n: vec3f, alb: vec3f, gloss: f32) -> vec3f {
+  let up = vec3f(0.0, 1.0, 0.0);
+  let toEye = normalize(u.uCamPos - v);
+  var sunE = vec3f(0.0);
+  var l = u.uSunDir;
+  var e = vec3f(0.0);
+  if (v.y < 0.0) {
+    let ts = refract(-u.uSunDir, up, 1.0 / IOR);
+    l = -ts;
+    if (u.uSunDir.y > 0.0) {
+      let ls = -v.y / max(-ts.y, 0.05);
+      let entry = v - ts * ls;
+      if (seesOutside(vec3f(entry.x, EPS, entry.z), u.uSunDir)) {
+        sunE = u.uSunE * ((1.0 - fresnelWater(u.uSunDir.y)) * cloudTrans(entry)) * exp(-WATER_ABS * ls);
+      }
+    }
+    e = spotIrradiance(v, n) * exp(-WATER_ABS * -v.y);
+  } else {
+    if (u.uSunDir.y > 0.0 && seesOutside(v, u.uSunDir)) { sunE = u.uSunE * cloudTrans(v); }
+    e = spotIrradiance(v, n);
+  }
+  let hv = normalize(l + toEye);
+  let spec = gloss * pow(max(dot(n, hv), 0.0), 40.0) * max(dot(n, l), 0.0);
+  return alb / PI * (e + sunE * max(dot(n, l), 0.0)) + sunE * spec;
+}
+// 魚・植物の点 w の影が水盤の底に落ちる所を、影の画像の座標（-1〜1）で。水面より上の点は、日差しの向きに水面まで下ろしてから屈折させる
+fn fishShadowPoint(w0: vec3f) -> vec2f {
+  let L = -u.uSunDir;
+  var w = w0;
+  if (w.y > 0.0) { w += L * (w.y / max(-L.y, 1e-3)); }
+  let ts = refract(L, vec3f(0.0, 1.0, 0.0), 1.0 / IOR);
+  let b = w + ts * ((w.y + u.uPoolDepth) / max(-ts.y, 1e-3));
+  let a = u.uFishArea;
+  return vec2f((b.x - a.x) / (a.y - a.x), (b.z - a.z) / (a.w - a.z)) * 2.0 - 1.0;
+}
+`;
+
+// ---- 水盤の魚・植物：画面に出す段階の前に、魚・植物だけを画像に描く（src/room/gl.ts と同じ）----
+// 体のくねりは Godot の魚の泳ぎ方（横揺れ・首振り・尾へ伝わる波・ねじれ）。水の中の点は、平らな水面で屈折して見える位置に描き、
+// 深さの比べ合いには、カメラから水面を通って魚に届くまでの道のりを使う。影の画像は、日差しの向きに水盤の底へ映した魚の形
+const fishShader = /* wgsl */ `
+${common}
+${FISH_WGSL}
+@group(1) @binding(0) var fishColor: texture_2d<f32>;
+@group(1) @binding(1) var fishS: sampler;
+// 描く物ごとの値（置く行列・魚か・つや・裏も表とするか）
+struct Obj { model: mat4x4f, kind: f32, spec: f32, twoSided: f32, pad: f32 }
+@group(1) @binding(2) var<uniform> obj: Obj;
+// 魚だけ体をくねらせる
+fn objBend(p: vec3f, n: vec3f) -> Bent {
+  if (obj.kind < 0.5) { return fishBend(p, n); }
+  return Bent(p, n);
+}
+
+struct FishIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f }
+struct FishOut { @builtin(position) clip: vec4f, @location(0) world: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) path: f32 }
+
+@vertex fn fishVs(i: FishIn) -> FishOut {
+  let b = objBend(i.pos, i.nrm);
+  let w = (obj.model * vec4f(b.p, 1.0)).xyz;
+  let a = fishApparent(w);
+  var c = u.uViewProj * vec4f(a.xyz, 1.0);
+  c.z = 0.5 * (c.z + c.w); // WebGL の奥行き（-1〜1）を WebGPU の 0〜1 に
+  var o: FishOut;
+  o.clip = c;
+  o.world = w;
+  o.n = (obj.model * vec4f(b.n, 0.0)).xyz;
+  o.uv = i.uv;
+  o.path = a.w;
+  return o;
+}
+struct FishTargets { @location(0) light: vec4f, @location(1) alb: vec4f }
+@fragment fn fishFs(i: FishOut) -> FishTargets {
+  let alb = pow(textureSample(fishColor, fishS, i.uv).rgb, vec3f(2.2));
+  let v = i.world;
+  var n = normalize(i.n);
+  // 葉のような薄い面は、見ている側を表にする
+  if (obj.twoSided > 0.5 && dot(n, u.uCamPos - v) < 0.0) { n = -n; }
+  var o: FishTargets;
+  o.light = vec4f(fishLight(v, n, alb, obj.spec), select(-i.path, i.path, v.y < 0.0));
+  o.alb = vec4f(alb, 1.0);
+  return o;
+}
+
+@vertex fn fishShadowVs(i: FishIn) -> @builtin(position) vec4f {
+  let b = objBend(i.pos, i.nrm);
+  let q = fishShadowPoint((obj.model * vec4f(b.p, 1.0)).xyz);
+  return vec4f(q, 0.5, 1.0);
+}
+@fragment fn fishShadowFs() -> @location(0) vec4f { return vec4f(1.0); }
+`;
+
+export const ROOM_WGSL = { caustic: causticShader, trace: traceShader, display: displayShader, fish: fishShader };
 
 const CAUSTIC_PASS_BYTES = 64;
 const CAUSTIC_PASS_STRIDE = 256; // 動的なずらし（dynamic offset）の単位
@@ -1612,6 +1834,19 @@ export class GpuRoomRenderer implements RoomRenderer {
   private texArr: GPUTexture;
   private readonly texS: GPUSampler;
   private texKey = '';
+  /** 水盤の魚：魚だけを描いた画像（光と道のり・色・奥行き）、影の画像、形と模様 */
+  private fishT: { light: GPUTexture; alb: GPUTexture; depth: GPUTexture } | null = null;
+  private readonly fishShadow: GPUTexture;
+  private readonly fishSampleLayout: GPUBindGroupLayout;
+  private readonly fishDrawLayout: GPUBindGroupLayout;
+  private fishSampleBind: GPUBindGroup | null = null;
+  private readonly fishPipeline: GPURenderPipeline;
+  private readonly fishShadowPipeline: GPURenderPipeline;
+  /** 描く物ごとの値（置く行列など。動的なずらしで 1 つずつ読む） */
+  private readonly objBuffer: GPUBuffer;
+  private readonly objData = new Float32Array((OBJ_STRIDE / 4) * MAX_DRAW_OBJECTS);
+  /** モデルの形と色の画像（モデルの id ごと） */
+  private readonly modelGeo = new Map<string, { pos: GPUBuffer; nrm: GPUBuffer; uv: GPUBuffer; index: GPUBuffer; count: number; tex: GPUTexture; bind: GPUBindGroup }[]>();
 
   constructor(gpu: Gpu, core: RoomCore) {
     this.gpu = gpu;
@@ -1663,17 +1898,53 @@ export class GpuRoomRenderer implements RoomRenderer {
         { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
       ],
     });
-    const fullscreen = (code: string, format: GPUTextureFormat, label: string): GPURenderPipeline => {
+    // 水盤の魚：画面に出す段階で読む画像（光と道のり・色・影）と、魚を描くときの模様
+    this.fishSampleLayout = device.createBindGroupLayout({
+      label: 'room-fish-sample',
+      entries: [tex(0, 'unfilterable-float'), tex(1, 'unfilterable-float'), tex(2)],
+    });
+    this.fishDrawLayout = device.createBindGroupLayout({
+      label: 'room-fish-draw',
+      entries: [
+        tex(0), { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: OBJ_BYTES } },
+      ],
+    });
+    this.objBuffer = device.createBuffer({ size: this.objData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, label: 'room-objects' });
+    this.fishShadow = device.createTexture({ size: [FISH_SHADOW_SIZE, FISH_SHADOW_SIZE], format: 'r8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-fish-shadow' });
+    const fullscreen = (code: string, format: GPUTextureFormat, label: string, extra: GPUBindGroupLayout[] = []): GPURenderPipeline => {
       const module = device.createShaderModule({ code: head + code, label });
       return device.createRenderPipeline({
         label,
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.mainLayout] }),
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.mainLayout, ...extra] }),
         vertex: { module, entryPoint: 'vs' },
         fragment: { module, entryPoint: 'fs', targets: [{ format }] },
       });
     };
     this.tracePipeline = fullscreen(traceShader, ACCUM, 'room-trace');
-    this.displayPipeline = fullscreen(displayShader, gpu.format, 'room-display');
+    this.displayPipeline = fullscreen(displayShader, gpu.format, 'room-display', [this.fishSampleLayout]);
+    const fmodule = device.createShaderModule({ code: head + fishShader, label: 'room-fish' });
+    const fishBuffers: GPUVertexBufferLayout[] = [
+      { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
+      { arrayStride: 12, attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }] },
+      { arrayStride: 8, attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x2' }] },
+    ];
+    const fishLayout = device.createPipelineLayout({ bindGroupLayouts: [this.mainLayout, this.fishDrawLayout] });
+    this.fishPipeline = device.createRenderPipeline({
+      label: 'room-fish',
+      layout: fishLayout,
+      vertex: { module: fmodule, entryPoint: 'fishVs', buffers: fishBuffers },
+      fragment: { module: fmodule, entryPoint: 'fishFs', targets: [{ format: 'rgba16float' }, { format: 'rgba8unorm' }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+    });
+    this.fishShadowPipeline = device.createRenderPipeline({
+      label: 'room-fish-shadow',
+      layout: fishLayout,
+      vertex: { module: fmodule, entryPoint: 'fishShadowVs', buffers: fishBuffers },
+      fragment: { module: fmodule, entryPoint: 'fishShadowFs', targets: [{ format: 'r8unorm' }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
 
     // 段階 0：網目を描いて、届いた先の面の画像に足し込む（加算合成）
     const causticLayout0 = device.createBindGroupLayout({
@@ -1723,6 +1994,21 @@ export class GpuRoomRenderer implements RoomRenderer {
       size: [w, h], format: ACCUM, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: `room-accum-${i}`,
     });
     this.accum = [make(0), make(1)];
+    this.fishT?.light.destroy();
+    this.fishT?.alb.destroy();
+    this.fishT?.depth.destroy();
+    const ft = (format: GPUTextureFormat, label: string): GPUTexture => device.createTexture({
+      size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label,
+    });
+    this.fishT = { light: ft('rgba16float', 'room-fish-light'), alb: ft('rgba8unorm', 'room-fish-albedo'), depth: ft('depth24plus', 'room-fish-depth') };
+    this.fishSampleBind = device.createBindGroup({
+      layout: this.fishSampleLayout,
+      entries: [
+        { binding: 0, resource: this.fishT.light.createView() },
+        { binding: 1, resource: this.fishT.alb.createView() },
+        { binding: 2, resource: this.fishShadow.createView() },
+      ],
+    });
     this.rebind();
   }
 
@@ -1787,10 +2073,13 @@ export class GpuRoomRenderer implements RoomRenderer {
       this.current = next;
     }
 
+    if (this.uniforms.uObjOn!.value) this.renderObjects(encoder);
+
     // 段階 2：画面に出す
     const display = encoder.beginRenderPass({ colorAttachments: [{ view: this.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
     display.setPipeline(this.displayPipeline);
     display.setBindGroup(0, this.displayBinds[this.current]!);
+    display.setBindGroup(1, this.fishSampleBind!);
     display.draw(3);
     display.end();
 
@@ -1823,6 +2112,74 @@ export class GpuRoomRenderer implements RoomRenderer {
 
   finish(): Promise<void> {
     return this.gpu.device.queue.onSubmittedWorkDone();
+  }
+
+  // 水盤の魚・植物：それだけを画像に描き（光と道のり・色）、日が出ていれば水盤の底に落ちる影の画像も描く
+  private renderObjects(encoder: GPUCommandEncoder): void {
+    if (!this.fishT) return;
+    const objs = this.core.objects.slice(0, MAX_DRAW_OBJECTS);
+    objs.forEach((o, i) => {
+      const at = (i * OBJ_STRIDE) / 4;
+      this.objData.set(o.matrix, at);
+      this.objData.set([o.kind, o.spec, o.twoSided ? 1 : 0, 0], at + 16);
+    });
+    this.gpu.device.queue.writeBuffer(this.objBuffer, 0, this.objData, 0, (objs.length * OBJ_STRIDE) / 4);
+    const draw = (pass: GPURenderPassEncoder, pipeline: GPURenderPipeline): void => {
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, this.displayBinds[this.current]!);
+      objs.forEach((o, i) => {
+        for (const g of this.modelParts(o.model)) {
+          pass.setBindGroup(1, g.bind, [i * OBJ_STRIDE]);
+          pass.setVertexBuffer(0, g.pos);
+          pass.setVertexBuffer(1, g.nrm);
+          pass.setVertexBuffer(2, g.uv);
+          pass.setIndexBuffer(g.index, 'uint32');
+          pass.drawIndexed(g.count);
+        }
+      });
+      pass.end();
+    };
+    draw(encoder.beginRenderPass({
+      colorAttachments: [
+        { view: this.fishT.light.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+        { view: this.fishT.alb.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+      ],
+      depthStencilAttachment: { view: this.fishT.depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+    }), this.fishPipeline);
+    const shadow = encoder.beginRenderPass({ colorAttachments: [{ view: this.fishShadow.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
+    if ((this.uniforms.uSunDir!.value as THREE.Vector3).y > 0) draw(shadow, this.fishShadowPipeline);
+    else shadow.end();
+  }
+
+  // モデルの形と色の画像を GPU に送る（モデルごとに 1 度）
+  private modelParts(model: RoomCore['objects'][number]['model']): NonNullable<ReturnType<typeof this.modelGeo.get>> {
+    const have = this.modelGeo.get(model.id);
+    if (have) return have;
+    const device = this.gpu.device;
+    const buf = (data: Float32Array | Uint32Array, usage: number): GPUBuffer => {
+      const b = device.createBuffer({ size: data.byteLength, usage: usage | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(b, 0, data);
+      return b;
+    };
+    const parts = model.parts.map(({ mesh: m, pixels: px }) => {
+      const size = px ? MODEL_TEX_SIZE : 1;
+      const tex = device.createTexture({
+        size: [size, size], format: 'rgba8unorm', mipLevelCount: px ? px.levels.length : 1,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST, label: `room-model-${model.id}`,
+      });
+      if (px) px.levels.forEach((data, level) => { const s = size >> level; device.queue.writeTexture({ texture: tex, mipLevel: level }, data, { bytesPerRow: s * 4 }, [s, s]); });
+      else device.queue.writeTexture({ texture: tex }, new Uint8Array([180, 185, 190, 255]), { bytesPerRow: 4 }, [1, 1]);
+      const bind = device.createBindGroup({
+        layout: this.fishDrawLayout,
+        entries: [{ binding: 0, resource: tex.createView() }, { binding: 1, resource: this.texS }, { binding: 2, resource: { buffer: this.objBuffer, size: OBJ_BYTES } }],
+      });
+      return {
+        tex, bind, count: m.indices.length,
+        pos: buf(m.positions, GPUBufferUsage.VERTEX), nrm: buf(m.normals, GPUBufferUsage.VERTEX), uv: buf(m.uvs, GPUBufferUsage.VERTEX), index: buf(m.indices, GPUBufferUsage.INDEX),
+      };
+    });
+    this.modelGeo.set(model.id, parts);
+    return parts;
   }
 
   // 面に貼る画像を、画像の束（2D 配列テクスチャ）にまとめて送る。縮小の段も、読み込んだときに作った画素を送る
@@ -1862,6 +2219,12 @@ export class GpuRoomRenderer implements RoomRenderer {
     for (const t of this.causticTex.values()) t.destroy();
     this.screenTex.destroy();
     this.texArr.destroy();
+    this.fishT?.light.destroy();
+    this.fishT?.alb.destroy();
+    this.fishT?.depth.destroy();
+    this.fishShadow.destroy();
+    for (const parts of this.modelGeo.values()) for (const g of parts) for (const b of [g.pos, g.nrm, g.uv, g.index, g.tex]) b.destroy();
+    this.objBuffer.destroy();
     this.buffer.destroy();
     this.passBuffer.destroy();
     for (const g of Object.values(this.grids)) { g.vertex.destroy(); g.index.destroy(); }

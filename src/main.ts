@@ -8,6 +8,8 @@ import { kelvinAt, kelvinToRgb, skyColors } from './palette.ts';
 import { type RoomView, createRoomScene } from './room/scene.ts';
 import { roomMesh } from './room/room-models.ts';
 import './room/texture-files.ts'; // 面に貼る画像の一覧（site モードでも、保存した画像を貼れるように）
+import './room/fish-files.ts'; // 水盤の魚のモデルの一覧
+import './room/plant-files.ts'; // 水盤に置く植物のモデルの一覧
 import { findScene } from './scenes/index.ts';
 import { lightDebug } from './scenes/light-debug.ts';
 import { type SceneDef, type SceneInput, mergeParams } from './scenes/types.ts';
@@ -179,6 +181,9 @@ const roomUi = mode === 'room'
     onGuides: (g) => room?.setGuides(g),
     save: saveRoomSettings,
     venuePreset,
+    onFishJump: () => room?.fishJump(),
+    fishToJump: () => room?.fishToJump ?? null,
+    fishPos: () => room?.fishPos ?? null,
   })
   : null;
 if (roomUi) {

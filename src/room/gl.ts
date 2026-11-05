@@ -8,6 +8,7 @@ import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, ty
 import { MAX_ROOM_PRIMS } from './step.ts';
 import { TEX_SIZE } from './textures.ts';
 import { WATER_ABSORPTION, WATER_GLSL, WATER_IOR } from './water.ts';
+import { MODEL_TEX_SIZE } from './model-load.ts';
 
 const f3 = (n: number): string => n.toFixed(4);
 
@@ -64,6 +65,13 @@ uniform vec3 uGlassTintF[6]; // ガラスを真正面から通る光の割合（
 uniform int uPoolOn;         // 床の水盤
 uniform float uPoolDepth;    // 水盤の深さ
 uniform vec4 uPoolRect;      // 水盤のくぼみの壁（x0, x1, z0, z1）。STEP の床の穴のときだけ。四角い部屋では遠くに置いて当たらない
+uniform float uObjOn;        // 1 = 水盤の魚・植物を描く（画面に出す段階の前に描いた画像を読む）
+uniform float uObjDepth;     // 水の中の物の深さの目安（m。波で揺れて見える分のずれに使う）
+uniform float uFishOn;       // 1 = 水盤に魚がいる（src/room/fish.ts。はねた所の波紋）
+uniform vec4 uFishSwim;      // 尾を振る位相（rad）・振れ幅の倍率
+uniform vec4 uFishArea;      // 魚・植物の影の画像が覆う水盤の四角（x0, x1, z0, z1）
+uniform vec4 uFishRip0;      // 水しぶきの波紋（x, z, 起きてからの秒数（負ならなし）, 強さ）
+uniform vec4 uFishRip1;
 uniform int uCloudOn;        // 窓の外の空に雲
 uniform int uCloudShadow;    // 雲が日差しをさえぎる
 uniform float uCloudY;       // 雲の高さ（m）
@@ -173,11 +181,31 @@ float poolSeaInflow(vec2 p) {
   if ((m & 32) != 0) dm = min(dm, p.y - uRoomMin.z);
   return exp(-max(dm, 0.0) / uPoolSeaReach);
 }
+// 魚がはねた所から広がる波紋（src/room/gpu.ts と同じ）。vec3(高さ, dh/dx, dh/dz)。輪は広がりながら弱まる
+vec3 fishRippleOne(vec2 p, vec4 r) {
+  if (r.z < 0.0 || r.w <= 0.0) return vec3(0.0);
+  vec2 d = p - r.xy;
+  float dist = length(d);
+  float R = 0.1 + 0.32 * r.z;  // 輪の半径（m）
+  float w = 0.05 + 0.04 * r.z; // 輪の幅（m）
+  float x = dist - R;
+  float env = exp(-x * x / (w * w));
+  if (env < 1e-4) return vec3(0.0);
+  float k = 6.2832 / 0.06;     // 波長 6cm
+  float a = 0.004 * r.w * exp(-0.5 * r.z) / (1.0 + 4.0 * R);
+  float dh = a * env * (-2.0 * x / (w * w) * cos(k * x) - k * sin(k * x));
+  vec2 dir = d / max(dist, 1e-4);
+  return vec3(a * env * cos(k * x), dh * dir.x, dh * dir.y);
+}
+vec3 fishRipple(vec2 p) {
+  if (uFishOn < 0.5) return vec3(0.0);
+  return fishRippleOne(p, uFishRip0) + fishRippleOne(p, uFishRip1);
+}
 // 水盤の波（高さ・x・z の傾き）。壁の下が開いているときは、つながる面に近いほど海の波にする
 vec3 poolSurface(vec2 p) {
   float k = poolSeaInflow(p);
-  if (k < 1e-3) return poolWave(p);
-  return mix(poolWave(p), seaSurface(p, 0.0).xyz, k);
+  if (k < 1e-3) return poolWave(p) + fishRipple(p);
+  return mix(poolWave(p), seaSurface(p, 0.0).xyz, k) + fishRipple(p);
 }
 // 水の中を o から向き d に進む光線が、海とつながる面を抜けるまでの距離（抜けなければ 1e9）と、その面
 float poolSeaWall(vec3 o, vec3 d, out int face) {
@@ -1015,6 +1043,44 @@ uniform mat4 uViewProj;
 in vec2 vUv;
 out vec4 fragColor;
 
+// ---- 水盤の魚・植物（段階 2 の前に描いた画像を読む。src/room/gpu.ts と同じ）----
+// uObjTex：物の直接の光（rgb）と、カメラからの道のり（a。水の中なら正、水の上なら負）。uObjAlb：物の色（rgb）と、物があるか（a）
+uniform sampler2D uObjTex;
+uniform sampler2D uObjAlb;
+uniform sampler2D uObjShadow;
+void objLoad(vec2 q, out vec4 light, out vec4 alb) {
+  ivec2 t = clamp(ivec2(floor(q)), ivec2(0), textureSize(uObjTex, 0) - 1);
+  light = texelFetch(uObjTex, t, 0);
+  alb = texelFetch(uObjAlb, t, 0);
+}
+// 水面の点 p から屈折して水の中へ進む光線（rd）の先の物（魚・植物）：vec4(物の明るさ, 水の中の道のり)。なければ道のり 1e9。
+// 物の画像は平らな水面で屈折した見え方で描いてあるので、波で曲がった分（平らな水面との向きの差 × 物までの道のり）だけずらして読む
+vec4 objUnder(vec3 p, vec3 d, vec3 rd, vec3 ind) {
+  vec4 none = vec4(0.0, 0.0, 0.0, 1e9);
+  if (uObjOn < 0.5) return none;
+  vec3 rf = refract(d, vec3(0.0, 1.0, 0.0), 1.0 / IOR);
+  float lw = uObjDepth / max(-rd.y, 0.2);
+  vec4 c = uViewProj * vec4(p + (rd - rf) * lw, 1.0);
+  if (c.w <= 0.0) return none;
+  vec4 fl, fa;
+  objLoad((c.xy / c.w * 0.5 + 0.5) * uRes, fl, fa);
+  if (fa.a < 0.5 || fl.w <= 0.0) return none;
+  // 物に届くまわりの光は、水面で受ける照り返しの光を、物の深さ（水の中の道のり × 下向きの割合）までの吸収で弱めたもの
+  float w = max(fl.w - distance(uCamPos, p), 0.0);
+  return vec4(fl.rgb + fa.rgb * ind * exp(-WATER_ABS * w * max(-rd.y, 0.1)), w);
+}
+// 水盤の底の点 b で、魚・植物の影が日差しをさえぎらない割合（影の画像の画素の段が見えないよう、近くの 5 点でぼかす）
+float objShade(vec3 b) {
+  if (uObjOn < 0.5) return 1.0;
+  vec4 a = uFishArea;
+  vec2 uv = vec2((b.x - a.x) / (a.y - a.x), (b.z - a.z) / (a.w - a.z));
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 1.0;
+  float o = 1.5 / float(textureSize(uObjShadow, 0).x);
+  float sh = (2.0 * texture(uObjShadow, uv).r + texture(uObjShadow, uv + vec2(o, o)).r + texture(uObjShadow, uv - vec2(o, o)).r
+    + texture(uObjShadow, uv + vec2(o, -o)).r + texture(uObjShadow, uv + vec2(-o, o)).r) / 6.0;
+  return 1.0 - 0.85 * sh;
+}
+
 // 太陽の円盤の決まった 12 点から、窓を通って届く直射日光（影の縁のぼけは円盤の大きさで決まる）
 // ---- プリズム（画面に出す段階で足す光。照り返しの計算には入れない）----
 // 虹の色（t = 0 で赤 → 1 で紫）。少し白を混ぜて淡くする
@@ -1531,6 +1597,7 @@ vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
   float kSea = poolSeaInflow(p.xz);
   vec3 hwp = poolWave(p.xz);
   if (kSea > 1e-3) hwp = mix(hwp, seaSurface(p.xz, distance(uCamPos, p) * uPixAngle / sqrt(max(-d.y, 1e-3))).xyz, kSea);
+  hwp += fishRipple(p.xz);
   vec3 n = waveNormal(hwp);
   float F = fresnelWater(dot(-d, n));
   // 屈折して底へ。水に吸収されて、深いほど青緑になる（見る光の道のりと、日差しが底まで届く道のり）
@@ -1560,7 +1627,7 @@ vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
       inner = smoothstep(0.0, -0.15, pd); // 日だまりの縁の近くは、光の揺らぎの画像の縁が見えないよう平らな水面の値に
     }
   }
-  vec3 lb = texAlbedo(3, b, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
+  vec3 lb = texAlbedo(3, b, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
   // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
   vec4 pw = poolPitWall(p, rd);
   if (pw.w < tb) {
@@ -1571,6 +1638,9 @@ vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
   int wf;
   float tw = poolSeaWall(p, rd, wf);
   if (tw < tb) lb = uPoolSea < 1.5 ? uSeaBody * uGlassTintF[wf] : uSeaBody;
+  // 底・壁より手前に魚・植物があれば、その色（水の中の道のりの分、吸収される）
+  vec4 fu = objUnder(p, d, rd, ind);
+  if (fu.w < min(tb, min(pw.w, tw))) lb = fu.rgb * exp(-WATER_ABS * fu.w);
   // 反射：窓の外（空・海と、映り込んだ太陽のきらめき）か、部屋の面
   vec3 rr = reflect(d, n);
   rr.y = abs(rr.y); // 海の波が入った急な波では、跳ね返りが下を向くことがある（窓の外の海と同じく、上へ折り返す）
@@ -1614,6 +1684,12 @@ vec3 subSample(vec2 q, vec3 ind) {
   if (!primaryHit(q, f, p, d)) return OUTSIDE;
   vec3 lamp = spotLamp(uCamPos, d, distance(uCamPos, p)); // ライトの器具そのもの
   if (lamp.x + lamp.y + lamp.z > 0.0) return lamp;
+  // 水面から上に出た魚（はねている間）・植物
+  if (uObjOn > 0.5) {
+    vec4 fl, fa;
+    objLoad(q, fl, fa);
+    if (fa.a > 0.5 && fl.w < 0.0 && -fl.w < distance(uCamPos, p)) return fl.rgb + fa.rgb * ind;
+  }
   // ガラスの壁：透けた外の景色を足し、光線を反射させて、その先を下の処理で描く（反射の割合 w を掛ける）
   float w = 1.0;
   vec3 ind2 = ind;
@@ -1688,6 +1764,147 @@ export interface RoomRenderer {
   dispose(): void;
 }
 
+// ---- 水盤の魚・植物：画面に出す段階の前に、魚・植物だけを画像に描く（src/room/gpu.ts と同じ）----
+// 魚の体のくねり・見える位置・光・影の位置。描く物ごとの値（置く行列・魚か・つや・裏も表とするか）は uObj*
+const FISH_GLSL = /* glsl */ `
+uniform mat4 uObjModel;
+uniform float uObjKind;   // 0 = 魚（体をくねらせる）、1 = 動かない物
+uniform float uObjSpec;   // 日差しのつやの強さ
+uniform float uObjTwo;    // 1 = 裏からも表として明るさを求める（葉のような薄い面）
+vec2 rot2(float a, vec2 v) { float c = cos(a), s = sin(a); return vec2(c * v.x - s * v.y, s * v.x + c * v.y); }
+// 形は長さ 1・頭 +z・背 +y。body は尾 0〜頭 1。尾の側ほど大きく動く（mask）
+void fishBend(inout vec3 p, inout vec3 n) {
+  float t = uFishSwim.x;
+  float amp = uFishSwim.y;
+  float body = p.z + 0.5;
+  float mask = smoothstep(0.3, 1.0, 1.0 - body);
+  // 横揺れ（体ぜんたいが左右に動く）と首振り（体ぜんたいが y 軸のまわりに少し回る）
+  p.x += cos(t) * 0.02 * amp;
+  float pv = cos(t) * 0.08 * amp;
+  p.xz = rot2(pv, p.xz);
+  n.xz = rot2(pv, n.xz);
+  // 頭から尾へ伝わる波と、ねじれ（尾の側だけ）
+  float ph = t + body * 3.0;
+  p.x += cos(ph) * mask * 0.1 * amp;
+  float tw = cos(ph) * 0.25 * amp * mask;
+  p.xy = rot2(tw, p.xy);
+  n.xy = rot2(tw, n.xy);
+}
+// 水の中の点 v が、平らな水面で屈折して見える位置（xyz）と、カメラから水面を通って v に届くまでの道のり（w）。
+// 水面で曲がる点は、屈折の法則（sinθ空気 = 屈折率 × sinθ水）を満たす所を二分法で探す
+vec4 fishApparent(vec3 v) {
+  vec3 c = uCamPos;
+  if (v.y >= 0.0 || c.y <= 0.0) return vec4(v, distance(c, v));
+  vec2 dxz = v.xz - c.xz;
+  float R = length(dxz), h1 = c.y, h2 = -v.y;
+  float lo = 0.0, hi = R;
+  for (int k = 0; k < 20; k++) {
+    float x = 0.5 * (lo + hi);
+    float f = x / sqrt(x * x + h1 * h1) - IOR * (R - x) / sqrt((R - x) * (R - x) + h2 * h2);
+    if (f > 0.0) hi = x; else lo = x;
+  }
+  float x = 0.5 * (lo + hi);
+  vec2 dir = R > 1e-6 ? dxz / R : vec2(0.0);
+  vec3 s = vec3(c.x + dir.x * x, 0.0, c.z + dir.y * x);
+  float path = distance(c, s) + distance(s, v);
+  return vec4(c + normalize(s - c) * path, path);
+}
+// 魚・植物の点 v（向き n、色 alb）が出す光：日差し（水の中では、水面で屈折し、深さの分だけ吸収される）・まわりの照明・ライト。
+// 日差しの照り返し（つや）を uObjSpec の強さで足す（銀色の魚の体）
+vec3 fishLight(vec3 v, vec3 n, vec3 alb) {
+  vec3 up = vec3(0.0, 1.0, 0.0);
+  vec3 toEye = normalize(uCamPos - v);
+  vec3 sunE = vec3(0.0);
+  vec3 l = uSunDir;
+  vec3 e;
+  if (v.y < 0.0) {
+    vec3 ts = refract(-uSunDir, up, 1.0 / IOR);
+    l = -ts;
+    if (uSunDir.y > 0.0) {
+      float ls = -v.y / max(-ts.y, 0.05);
+      vec3 entry = v - ts * ls;
+      if (seesOutside(vec3(entry.x, EPS, entry.z), uSunDir)) sunE = uSunE * ((1.0 - fresnelWater(uSunDir.y)) * cloudTrans(entry)) * exp(-WATER_ABS * ls);
+    }
+    e = spotIrradiance(v, n) * exp(-WATER_ABS * -v.y);
+  } else {
+    if (uSunDir.y > 0.0 && seesOutside(v, uSunDir)) sunE = uSunE * cloudTrans(v);
+    e = spotIrradiance(v, n);
+  }
+  vec3 hv = normalize(l + toEye);
+  float spec = uObjSpec * pow(max(dot(n, hv), 0.0), 40.0) * max(dot(n, l), 0.0);
+  return alb / PI * (e + sunE * max(dot(n, l), 0.0)) + sunE * spec;
+}
+// 魚・植物の点 w の影が水盤の底に落ちる所を、影の画像の座標（-1〜1）で。水面より上の点は、日差しの向きに水面まで下ろしてから屈折させる
+vec2 fishShadowPoint(vec3 w) {
+  vec3 L = -uSunDir;
+  if (w.y > 0.0) w += L * (w.y / max(-L.y, 1e-3));
+  vec3 ts = refract(L, vec3(0.0, 1.0, 0.0), 1.0 / IOR);
+  vec3 b = w + ts * ((w.y + uPoolDepth) / max(-ts.y, 1e-3));
+  vec4 a = uFishArea;
+  return vec2((b.x - a.x) / (a.y - a.x), (b.z - a.z) / (a.w - a.z)) * 2.0 - 1.0;
+}
+`;
+const fishVert = /* glsl */ `
+${common}
+${FISH_GLSL}
+uniform mat4 uViewProj;
+in vec3 position;
+in vec3 normal;
+in vec2 uv;
+out vec3 vWorld;
+out vec3 vN;
+out vec2 vUv;
+out float vPath;
+void main() {
+  vec3 p = position, n = normal;
+  if (uObjKind < 0.5) fishBend(p, n);
+  vec3 w = (uObjModel * vec4(p, 1.0)).xyz;
+  vec4 a = fishApparent(w);
+  gl_Position = uViewProj * vec4(a.xyz, 1.0);
+  vWorld = w;
+  vN = (uObjModel * vec4(n, 0.0)).xyz;
+  vUv = uv;
+  vPath = a.w;
+}
+`;
+const fishFrag = /* glsl */ `
+${common}
+${FISH_GLSL}
+uniform sampler2D uFishColor;
+in vec3 vWorld;
+in vec3 vN;
+in vec2 vUv;
+in float vPath;
+layout(location = 0) out vec4 oLight;
+layout(location = 1) out vec4 oAlb;
+void main() {
+  vec3 alb = pow(texture(uFishColor, vUv).rgb, vec3(2.2));
+  vec3 n = normalize(vN);
+  // 葉のような薄い面は、見ている側を表にする
+  if (uObjTwo > 0.5 && dot(n, uCamPos - vWorld) < 0.0) n = -n;
+  oLight = vec4(fishLight(vWorld, n, alb), vWorld.y < 0.0 ? vPath : -vPath);
+  oAlb = vec4(alb, 1.0);
+}
+`;
+const fishShadowVert = /* glsl */ `
+${common}
+${FISH_GLSL}
+in vec3 position;
+in vec3 normal;
+void main() {
+  vec3 p = position, n = normal;
+  if (uObjKind < 0.5) fishBend(p, n);
+  gl_Position = vec4(fishShadowPoint((uObjModel * vec4(p, 1.0)).xyz), 0.0, 1.0);
+}
+`;
+const fishShadowFrag = /* glsl */ `
+precision highp float;
+out vec4 oShadow;
+void main() { oShadow = vec4(1.0); }
+`;
+/** 水盤の魚・植物の影の画像の大きさ（画素、水盤の四角を覆う） */
+const FISH_SHADOW_SIZE = 1024;
+
 export class GlRoomRenderer implements RoomRenderer {
   readonly canvas: HTMLCanvasElement;
   private readonly renderer: THREE.WebGLRenderer;
@@ -1710,6 +1927,16 @@ export class GlRoomRenderer implements RoomRenderer {
   /** 面に貼る画像の束（どの材質からも同じ物を参照する）と、送った画像の組 */
   private readonly texArr: { value: THREE.DataArrayTexture } = { value: new THREE.DataArrayTexture(new Uint8Array(4), 1, 1, 1) };
   private texKey = '';
+  /** 水盤の魚・植物：それだけを描いた画像（光と道のり・色）、影の画像、モデルの形と色の画像（モデルの id ごと） */
+  private readonly fishTarget: THREE.WebGLRenderTarget;
+  private readonly fishShadowTarget: THREE.WebGLRenderTarget;
+  private readonly fishMat: THREE.RawShaderMaterial;
+  private readonly fishShadowMat: THREE.RawShaderMaterial;
+  private readonly fishScene = new THREE.Scene();
+  private readonly fishShadowScene = new THREE.Scene();
+  private readonly fishMesh: THREE.Mesh;
+  private readonly fishShadowMesh: THREE.Mesh;
+  private readonly modelGeo = new Map<string, { geo: THREE.BufferGeometry; tex: THREE.DataTexture }[]>();
 
   constructor(core: RoomCore) {
     this.core = core;
@@ -1740,6 +1967,10 @@ export class GlRoomRenderer implements RoomRenderer {
       minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: true, depthBuffer: false,
     });
 
+    // 水盤の魚の画像（光と道のり・色の 2 枚に同時に描く）と影の画像
+    this.fishTarget = new THREE.WebGLRenderTarget(1, 1, { count: 2, type: THREE.HalfFloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true });
+    this.fishShadowTarget = new THREE.WebGLRenderTarget(FISH_SHADOW_SIZE, FISH_SHADOW_SIZE, { format: THREE.RedFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
+
     // 値はすべて core の同じ物を参照する（core が書き換えれば、そのまま描く値になる）
     const shared = { ...core.shared, uScreenTex: { value: this.screenTarget.texture }, uTexArr: this.texArr };
     const causticUniforms = {
@@ -1754,7 +1985,24 @@ export class GlRoomRenderer implements RoomRenderer {
     const material = (vertexShader: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial =>
       new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader, fragmentShader, depthTest: false, depthWrite: false, uniforms });
     this.traceMat = material(vert, traceFrag, { ...shared, ...causticUniforms, uPrev: { value: this.readT.texture }, ...core.trace });
-    this.displayMat = material(vert, displayFrag, { ...shared, ...causticUniforms, uAccum: { value: this.readT.texture }, ...core.display });
+    this.displayMat = material(vert, displayFrag, {
+      ...shared, ...causticUniforms, uAccum: { value: this.readT.texture }, ...core.display,
+      uObjTex: { value: this.fishTarget.textures[0] }, uObjAlb: { value: this.fishTarget.textures[1] }, uObjShadow: { value: this.fishShadowTarget.texture },
+    });
+    const raw = (vertexShader: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): THREE.RawShaderMaterial =>
+      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader, fragmentShader, uniforms, side: THREE.DoubleSide });
+    // 描く物ごとの値（描く前に書き換える。両方の材質で同じ物を参照する）
+    const obj = { uObjModel: { value: new THREE.Matrix4() }, uObjKind: { value: 0 }, uObjSpec: { value: 0 }, uObjTwo: { value: 0 } };
+    this.fishMat = raw(fishVert, fishFrag, { ...shared, ...obj, uViewProj: core.display.uViewProj, uFishColor: { value: null } });
+    this.fishShadowMat = raw(fishShadowVert, fishShadowFrag, { ...shared, ...obj });
+    this.fishMesh = new THREE.Mesh(new THREE.BufferGeometry(), this.fishMat);
+    this.fishShadowMesh = new THREE.Mesh(new THREE.BufferGeometry(), this.fishShadowMat);
+    for (const [scene, mesh] of [[this.fishScene, this.fishMesh], [this.fishShadowScene, this.fishShadowMesh]] as const) {
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+    }
+    this.fishShadowMat.depthTest = false;
+    this.fishShadowMat.depthWrite = false;
     this.causticMat = material(causticVert, causticFrag, {
       ...shared,
       uGridO: { value: new THREE.Vector3() },
@@ -1792,6 +2040,7 @@ export class GlRoomRenderer implements RoomRenderer {
     this.renderer.setSize(w, h, false);
     this.readT.setSize(w, h);
     this.writeT.setSize(w, h);
+    this.fishTarget.setSize(w, h);
   }
 
   render(frame: RoomFrame): void {
@@ -1828,11 +2077,64 @@ export class GlRoomRenderer implements RoomRenderer {
       [this.readT, this.writeT] = [this.writeT, this.readT];
     }
 
+    if (this.core.shared.uObjOn.value) this.renderObjects();
+
     // 段階 2：画面に出す
     this.displayMat.uniforms['uAccum']!.value = this.readT.texture;
     this.quad.material = this.displayMat;
     renderer.setRenderTarget(null);
     renderer.render(this.quadScene, this.quadCam);
+  }
+
+  // 水盤の魚・植物：それだけを画像に描き（光と道のり・色）、日が出ていれば水盤の底に落ちる影の画像も描く
+  private renderObjects(): void {
+    const renderer = this.renderer;
+    const u = this.fishMat.uniforms;
+    const sun = this.core.shared.uSunDir.value.y > 0;
+    renderer.setClearColor(0x000000, 0);
+    renderer.setRenderTarget(this.fishShadowTarget);
+    renderer.clear(true, false, false);
+    renderer.setRenderTarget(this.fishTarget);
+    renderer.clear(true, true, false);
+    for (const o of this.core.objects) {
+      u['uObjModel']!.value.fromArray(o.matrix);
+      u['uObjKind']!.value = o.kind;
+      u['uObjSpec']!.value = o.spec;
+      u['uObjTwo']!.value = o.twoSided ? 1 : 0;
+      for (const g of this.modelParts(o.model)) {
+        this.fishMesh.geometry = g.geo;
+        this.fishShadowMesh.geometry = g.geo;
+        u['uFishColor']!.value = g.tex;
+        renderer.setRenderTarget(this.fishTarget);
+        renderer.render(this.fishScene, this.quadCam);
+        if (sun) {
+          renderer.setRenderTarget(this.fishShadowTarget);
+          renderer.render(this.fishShadowScene, this.quadCam);
+        }
+      }
+    }
+  }
+
+  // モデルの形と色の画像を作る（モデルごとに 1 度）
+  private modelParts(model: RoomCore['objects'][number]['model']): { geo: THREE.BufferGeometry; tex: THREE.DataTexture }[] {
+    const have = this.modelGeo.get(model.id);
+    if (have) return have;
+    const parts = model.parts.map(({ mesh: m, pixels: px }) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(m.positions, 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(m.normals, 3));
+      geo.setAttribute('uv', new THREE.BufferAttribute(m.uvs, 2));
+      geo.setIndex(new THREE.BufferAttribute(m.indices, 1));
+      const tex = px ? new THREE.DataTexture(new Uint8Array(px.levels[0]!), MODEL_TEX_SIZE, MODEL_TEX_SIZE) : new THREE.DataTexture(new Uint8Array([180, 185, 190, 255]), 1, 1);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.minFilter = px ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.generateMipmaps = !!px;
+      tex.needsUpdate = true;
+      return { geo, tex };
+    });
+    this.modelGeo.set(model.id, parts);
+    return parts;
   }
 
   async finish(): Promise<void> {
@@ -1879,6 +2181,11 @@ export class GlRoomRenderer implements RoomRenderer {
     this.traceMat.dispose();
     this.displayMat.dispose();
     this.causticMat.dispose();
+    this.fishMat.dispose();
+    this.fishShadowMat.dispose();
+    this.fishTarget.dispose();
+    this.fishShadowTarget.dispose();
+    for (const parts of this.modelGeo.values()) for (const g of parts) { g.geo.dispose(); g.tex.dispose(); }
     this.readT.dispose();
     this.writeT.dispose();
     for (const rt of this.causticTargets.values()) rt.dispose();
