@@ -256,6 +256,8 @@ export function mountRoomUi(
       roomChanged();
     });
     fr.add(shapeInfo, 'text').name('形').disable().listen();
+    // STEP を読んだままの面（くぼみ・壁の厚みの外側も）を、光の計算なしで見る別のページ（room-structure.html）
+    fr.add({ open: () => window.open(`./room-structure.html?model=${encodeURIComponent(shape.id === 'box' ? '' : shape.id)}`, '_blank') }, 'open').name('部屋の形だけを別のタブで見る');
   }
 
   // 画面の設定。照り返しを 0 にすると、窓から直接届く光だけになる（照り返しの効果を見比べられる）
@@ -659,13 +661,28 @@ export function mountRoomUi(
   // 作った天気（試作）：観測データを使わず、日付・場所から計算した天気で、雲の量・厚さ・風を動かす（src/weather.ts。?weather=made、?weatherMode=weekday）
   const made = { on: q.get('weather') === 'made', mode: oneOf(q.get('weatherMode') ?? '', WEATHER_MODES, 'random') as WeatherMode };
   const fwx = gui.addFolder('作った天気（試作）');
-  // オンにしたときだけ、雲と雲の影をオンにする（そのあとは、雲の影などをパネルで切り替えられる）
-  const madeStart = (): void => { if (!made.on) return; settings.clouds = true; settings.cloudShadow = true; fc.controllers.forEach((c) => c.updateDisplay()); };
+  // オンにしたときだけ、雲と雲の影をオンにする（そのあとは、雲の影などをパネルで切り替えられる）。
+  // オンにする前の雲・風の値を覚えておき、オフにしたら戻す（戻さないと、作った天気の値が残ってオン・オフで見た目が変わらない）
+  const MADE_KEYS = ['clouds', 'cloudShadow', 'cloudAmount', 'cloudOpacity', 'windMS', 'windFromDeg'] as const;
+  let madeBefore: Pick<typeof settings, (typeof MADE_KEYS)[number]> | null = null;
+  const madeStart = (): void => {
+    if (made.on) {
+      madeBefore ??= Object.fromEntries(MADE_KEYS.map((k) => [k, settings[k]])) as NonNullable<typeof madeBefore>;
+      settings.clouds = true;
+      settings.cloudShadow = true;
+      madeAt = -Infinity;
+    } else if (madeBefore) {
+      Object.assign(settings, madeBefore);
+      madeBefore = null;
+      madeNow = null;
+    }
+    fc.controllers.forEach((c) => c.updateDisplay());
+  };
   fwx.add(made, 'on').name('作った天気で雲・風を動かす').onChange(madeStart);
-  madeStart();
   fwx.add(made, 'mode', { '日ごとにランダム（前の日と同じ型にしない）': 'random', '季節ごとに曜日で決める': 'weekday' }).name('日ごとの天気の選び方');
   let madeNow: Weather | null = null;
   let madeAt = -Infinity;
+  madeStart();
   // 地上の天気を、雲の設定に移す。雲の高さの風は地上より強いので、地上の風速を 4 倍して 10 m/s 足す
   const applyMade = (): void => {
     const t = performance.now();

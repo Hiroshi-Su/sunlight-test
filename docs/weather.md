@@ -260,6 +260,7 @@
 | 風が吹いてくる方位 | そのまま使う |
 
 - **雲の影**：オンにしたときに、雲と雲の影もオンにする。そのあと雲の影はパネルでオフにできる。
+- **オフにしたとき**（2026-11-09 に直した）：オンにする前の雲・風の設定（雲を出すか・雲の影・雲の量・厚さ・流れる速さ・風の方位）を覚えておき、オフにしたら戻す。前は、作った天気が書き込んだ値がオフにしても残り、オン・オフを切り替えても見た目が変わらなかった。なお、オンのまま設定を保存すると、作った天気の値の方が保存される。
 - **値の刻み**：雲の量と厚さは 1/200 刻みに丸める。値が少し変わるたびに、照り返しの計算をやり直さないため。
 - **まだ映像に使っていない値**：気温・湿度・雨量は、状態表示に出すだけ。雨粒や窓の水滴、湿度による霞などには、まだ使っていない。
 
@@ -301,3 +302,19 @@
 - **均時差は入れていない**ので、太陽の時刻は ±15 分ほどずれる。天気の流れには影響が小さい。
 - **気温・湿度・雨を映像に使うのはこれから。** 例：雨の日に窓の水滴、湿度が高い日の霞、夕立の前後の光の変わり方。
 - リアルタイムの天気を取れるようになったら、ネットが切れたときだけ作った天気に切り替える（`docs/system.md` 4.5 節）。
+
+### 8.1 リアルタイムの天気を取る API の候補（2026-11-09 に調べた。まだ決めていない）
+
+OpenWeather の商用プランは問い合わせ中（返事待ち）。商用で使えるほかの候補を並べる。価格は比較サイトの値で、サイトによって食い違うので、決める前に各社の公式の料金ページと利用規約（商用の条件）で確かめる。
+
+| API | 商用での使い方 | 目安 |
+|---|---|---|
+| Open-Meteo | 無料版は商用不可。有料の Standard / Professional / Enterprise がある | 月 €15〜29 程度という情報が多い。過去のデータは Professional 以上らしい |
+| WeatherAPI.com | 商用向けの料金が出ている | Pro 月 $9、Business 月 $29 |
+| Visual Crossing | 過去のデータに強い | 月 $35 程度から、または問い合わせ |
+| Tomorrow.io | 高機能、企業向け | 月 $150 程度から、または問い合わせ |
+| Apple WeatherKit | Apple Developer Program（年 $99）に月 50 万回まで含まれる | 記憶による値で、調べてはいない |
+
+- 雲量・風・気温・雨の今の値と予報だけなら、Open-Meteo か WeatherAPI.com が安く済みそう
+- 無料で商用に使える候補（気象庁＋MET Norway の案、WeatherAPI.com など）と、それぞれの使用条件は `docs/system.md` 4.2 節にまとめた（2026-11-19）
+- 参照：[Open-Meteo の料金](https://open-meteo.com/en/pricing)、[Open-Meteo の商用のお知らせ](https://openmeteo.substack.com/p/api-subscriptions-for-commercial)、[Best Free Weather APIs in 2026](https://apibouncer.com/guides/best-free-weather-apis)、[10 Best Weather APIs for Developers in 2026](https://geekflare.com/guides/weather-api/)、[Tomorrow.io の料金（TrustRadius）](https://www.trustradius.com/products/tomorrow-io-weather-api/pricing)

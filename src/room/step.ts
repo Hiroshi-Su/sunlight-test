@@ -315,8 +315,28 @@ function adoptNeighbours(prims: RoomPrim[]): void {
   }
 }
 
+/** STEP の面 1 枚（部屋の形だけを見るページ用。読んだままの形を、部屋の座標にずらしたもの） */
+export interface StepFace {
+  /** 外側の輪と穴の輪（m、部屋の座標） */
+  loops: Vec3[][];
+  /** 部屋の内側（空間の側）を向く向き。壁の厚みの外側の面は、立体の外向き */
+  inward: Vec3;
+  /** outer = 壁の厚みの外側（光の計算では捨てる）、pit = 床のくぼみ（水盤にして面は使わない）、room = それ以外（光の計算に使う） */
+  kind: 'outer' | 'pit' | 'room';
+}
+
 /** STEP の文字列から、部屋の面の一覧を作る */
 export function roomMeshFromStep(text: string): RoomMesh {
+  return readStepRoom(text).mesh;
+}
+
+/** STEP の文字列から、読んだままの面（種類つき）と、光の計算に使う面の一覧を作る */
+export function stepStructure(text: string): { faces: StepFace[]; mesh: RoomMesh } {
+  const { mesh, raw } = readStepRoom(text);
+  return { faces: raw, mesh };
+}
+
+function readStepRoom(text: string): { mesh: RoomMesh; raw: StepFace[] } {
   const warnings: string[] = [];
   const faces = readFaces(text, warnings).filter((f) => len(areaVector(f.loops[0]!)) >= MIN_AREA_M2);
   if (faces.length === 0) throw new Error('平らな面が見つかりません');
@@ -346,6 +366,7 @@ export function roomMeshFromStep(text: string): RoomMesh {
   const ys = (f: Face): number[] => f.loops.flatMap((l) => l.map((p) => p[1]));
   let pitDepthM = 0;
   let pit: Face[] = [];
+  let pitTopY = Infinity;
   for (const fl of room.filter((f) => f.loops.length > 1 && mul(f.normal, flip)[1] > 0.99)) {
     const y = fl.loops[0]![0]![1];
     const below = room.filter((f) => Math.max(...ys(f)) <= y + 1e-6 && Math.min(...ys(f)) < y - 1e-6);
@@ -353,6 +374,7 @@ export function roomMeshFromStep(text: string): RoomMesh {
     const depth = y - Math.min(...below.flatMap(ys));
     if (depth <= pitDepthM) continue;
     pitDepthM = depth;
+    pitTopY = y;
     pit = below;
     room = room.filter((f) => !below.includes(f));
   }
@@ -390,5 +412,14 @@ export function roomMeshFromStep(text: string): RoomMesh {
   }
   const pb = pit.length ? bounds(pit.flatMap((f) => f.loops.flat()).map((p) => add(p, shift))) : null;
   const pitRect: RoomMesh['pitRect'] = pb ? [pb.min[0], pb.max[0], pb.min[2], pb.max[2]] : null;
-  return { size, prims, warnings: [...new Set(warnings)], pitDepthM, pitRect };
+  const mesh: RoomMesh = { size, prims, warnings: [...new Set(warnings)], pitDepthM, pitRect };
+  // 読んだままの面（そろえる前）を種類に分ける。くぼみは、くぼみの床の高さより下にある面
+  const tol = WELD_SPAN_M;
+  const raw: StepFace[] = faces.map((f) => {
+    const y = f.loops.flatMap((l) => l.map((p) => p[1]));
+    const outer = hollow && isOuter(f);
+    const kind = outer ? 'outer' : pitDepthM > 0 && Math.max(...y) <= pitTopY + tol && Math.min(...y) < pitTopY - tol ? 'pit' : 'room';
+    return { loops: f.loops.map((l) => l.map((p) => add(p, shift))), inward: outer ? f.normal : mul(f.normal, flip), kind };
+  });
+  return { mesh, raw };
 }

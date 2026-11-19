@@ -161,7 +161,8 @@ Windows では、BIOS の「AC 電源が戻ったら起動する」（Restore on
 | **OpenWeather（Current Weather Data）** | 1 分 60 回・月 100 万回 | ◯ | 「Weather data provided by OpenWeather」のクレジット表示が必要。キーの登録だけで使える |
 | OpenWeather（One Call API 3.0） | 1 日 1,000 回 | ◯ | 同上。支払い情報の登録が要るので、1 日の上限を 1,000 回に設定して課金されないようにする |
 | Open-Meteo | 1 日 1 万回 | × 無料枠は非商用のみ | 展示に使うなら有料の契約 |
-| 気象庁の公開データ | 無料 | 条件つきで可 | 大量のアクセスや再配布は利用規約の確認が要る |
+| 気象庁の公開データ | 無料 | ◯ | 雲量が無い。アメダスの JSON は公式の API ではない。くわしくは下の「気象庁＋MET Norway の案」 |
+| MET Norway（Locationforecast） | 無料（毎秒 20 回まで） | ◯（CC BY 4.0） | 全世界の雲量・風・気温・湿度・雨。観測ではなく予報モデルの値 |
 
 **第一候補は OpenWeather の Current Weather Data**。10 分ごとに取って 1 日 144 回で、無料枠に遠く届かない。クレジット表示は、作品の説明パネルやキャプションに入れる。
 
@@ -169,6 +170,58 @@ Windows では、BIOS の「AC 電源が戻ったら起動する」（Restore on
 
 - 2026-10-26：キャプションに置いてよいか、データを見せない使い方でライセンス（CC BY-SA 4.0 / ODbL）の「同じ条件で公開する」決まりが作品にかかるかを、OpenWeather に問い合わせた（個人の作品として。商業的な場所で展示するかもしれないことも伝えた）。**返事待ち**
 - ライセンスは、公式の資料どうしで書き方がそろっていない（料金のページは ODbL、ライセンスの説明資料は CC BY-SA 4.0）
+- 2026-11-17：返事が来た。出典は、データを使う場所に「Weather data provided by OpenWeather」・サイトへのリンク・ロゴを置けばよい。作品の中に置けないかと聞かれた。送られてきたガイドの推奨の文言は「Weather data © OpenWeather」で、はっきり見えること・データと同じ画面やページにあること・隠れた資料を開かずに読めることが条件。出典を出せない場合は、出典が要らない有料プランがある。作品は文字を出さないので中には置けないこと、キャプションに置き、リンクは QR コードにしてよいかを返信する予定
+
+#### 気象庁＋MET Norway の案（2026-11-19 検討中。まだ決めていない）
+
+OpenWeather の代わりに、どちらも無料で商用に使え、問い合わせが要らない 2 つを組み合わせる案。
+
+| 取る値 | どこから | 理由 |
+|---|---|---|
+| 気温・湿度・風向・風速・雨量・日照時間 | 気象庁（アメダス、10 分ごと） | 実際の観測値。日照時間は日差しの強さの目安にも使える |
+| 雲量 | MET Norway | アメダスには雲量が無い（夜は日照時間も 0 で雲の量がわからない） |
+
+ほかの候補を調べた結果（2026-11-17）：
+
+| サービス | 無料で商用 | 出典 | メモ |
+|---|---|---|---|
+| WeatherAPI.com | ◯（無料プランも商用可と明記） | 名前かロゴ | 1 つのキーは 1 つのサービスだけ。データを第三者に売らない |
+| Open-Meteo | ×（無料は非商用のみ） | CC BY 4.0 | 個人の非営利サイトなら無料 |
+| Visual Crossing | 規約からは読み取れない | はっきりしない | |
+| Tomorrow.io | ×（サイトで作った無料アカウントは商用禁止） | 「Powered by Tomorrow.io」とリンク | |
+
+**気象庁の使用条件**（[利用規約](https://www.jma.go.jp/jma/kishou/info/coment.html)・[ご利用上の留意事項](https://www.data.jma.go.jp/developer/ryuui.pdf)・[公共データ利用規約 第 1.0 版](https://www.digital.go.jp/resources/open_data/public_data_license_v1.0)）
+
+- 無料。**商用利用も可能**（留意事項に明記）。気象業務法の趣旨に反しない限り、二次利用に原則として制限はない。CC BY 4.0 に従って使ってもよい
+- 出典が「気象庁ホームページ」であることを書く（例：「出典：気象庁ホームページ（URL）」）
+- 加工して使うときは、出典とは別に、加工したことと、その責任が加工した側にあることを書く。加工したものを気象庁が作ったそのままのデータのように見せない
+- 気象庁のロゴ・シンボルマークは規約の対象外なので使わない（キャプションは文字だけ）
+- 気象業務法：独自の予報を他者に繰り返し提供するには許可が要る（第 17 条）。警報は気象庁しか出せない（第 23 条）。今の観測値を光に変えるだけで予報や警報は出さないので、どちらにもあたらない
+- データは予告なく変更・移転・削除され、メンテナンスで止まる・遅れることがある。気象庁は責任を負わない。アメダスの JSON（`www.jma.go.jp/bosai/…`）は公式の API として案内されたものではなく、特にこの影響を受けやすい（取れないときは 4.5 節の保存した値・平年値に切り替わる）
+- 取りに行く回数の決まりは無いが、アメダスの更新に合わせて 10 分に 1 回程度にする
+- 確実な配信が要るときは、気象業務支援センターなどの有料の配信になる
+
+**MET Norway の使用条件**（[Licensing and Data Policy](https://api.met.no/doc/License)・[Terms of Service](https://api.met.no/doc/TermsOfService)・[Licensing and crediting](https://www.met.no/en/free-meteorological-data/Licensing-and-crediting)）
+
+- 無料。ライセンスは NLOD 2.0 と CC BY 4.0 で、**商用にも使える**
+- 出典は「MET Norway」（The Norwegian Meteorological Institute）。例：「Data from MET Norway」「Based on data from MET Norway」。データを取れるページへのリンクは必須ではない
+- CC BY 4.0 の決まりとして、ライセンス名を書き、加工したことを書く。MET Norway が作品を推薦しているように見せない
+- API の使い方（守らないと止められる）
+  - 連絡先（メールか Web サイト）を入れた User-Agent をつける。でたらめな値は不正な使い方として扱われる。連絡先は公開のリポジトリに書かず、現地の設定（`.env` など）から読む
+  - 合計で毎秒 20 回まで。応答の `Expires` の時刻までは取り直さない（予報はおおよそ 1 時間ごとに更新）
+  - 緯度・経度は小数 4 桁まで（5 桁以上は拒否される）。HTTPS と gzip を使う
+  - サービス名に「Yr」を使わない
+  - 古い版は、知らせ（HTTP 203）が出てから約 1 か月で終わる。ログで気づけるようにする
+- 観測ではなく予報モデルの「今の時刻」の値。日本の場所でも使える。正確さの保証は無い
+
+**キャプションの出典の例**
+
+```
+気象データ：気象庁ホームページ（アメダス）、MET Norway（CC BY 4.0）をもとに作品内で加工
+Weather data: Japan Meteorological Agency; based on data from MET Norway (CC BY 4.0)
+```
+
+気象庁のページとライセンスの URL は、QR コードにまとめて載せてもよい。
 
 ### 4.3 取る値と、映像での使い道の例
 
@@ -443,4 +496,4 @@ flowchart TD
 - [three-line-trails](https://github.com/ray-zero3/three-line-trails)（光の軌跡の演出の参考。ライセンスの表記なし）
 - [渋谷サクラステージのシステム構成（rettuce.blog）](https://rettuce.blog/2024/01/11/shibuyasakurastage/)（Nuxt 3 のサーバーと Electron、webhook からの git pull、ngrok）
 - UPS：[価格.com の売れ筋](https://kakaku.com/pc/ups/ranking_0140/)（価格）、[APC BR550S-JP の評価](https://note.com/sone_ltd/n/n86e5f0aff5d9)（USB HID で OS がそのまま認識）、[APC BR550S-JP と オムロン BW55T の比較](https://mitani.work/feature/compare-ups-for-telework/)、[オムロン BW55T と NUT](https://zenn.dev/jlandowner/scraps/2903478a7ffa57)（通信の方式）、[オムロン PowerAct Pro](https://socialsolution.omron.com/jp/ja/products_service/ups/product/soft/poweractpro.html)、[APC BR1000S-JP](https://www.se.com/jp/ja/product/BR1000S-JP/)
-- 気象データ：[OpenWeather One Call API 3.0](https://old.openweathermap.org/api/one-call-3)、[OpenWeather の無料枠（2026）](https://apiscout.dev/guides/openweathermap-free-tier-limits-2026)、[Open-Meteo の料金](https://open-meteo.com/en/pricing)、[気象庁ホームページについて（利用規約）](https://www.jma.go.jp/jma/kishou/info/coment.html)
+- 気象データ：[OpenWeather One Call API 3.0](https://old.openweathermap.org/api/one-call-3)、[OpenWeather の無料枠（2026）](https://apiscout.dev/guides/openweathermap-free-tier-limits-2026)、[Open-Meteo の料金](https://open-meteo.com/en/pricing)、[気象庁ホームページについて（利用規約）](https://www.jma.go.jp/jma/kishou/info/coment.html)、[気象庁 ご利用上の留意事項](https://www.data.jma.go.jp/developer/ryuui.pdf)、[公共データ利用規約 第 1.0 版](https://www.digital.go.jp/resources/open_data/public_data_license_v1.0)、[MET Norway Licensing and Data Policy](https://api.met.no/doc/License)、[MET Norway Terms of Service](https://api.met.no/doc/TermsOfService)、[WeatherAPI.com の利用規約](https://www.weatherapi.com/terms.aspx)、[Open-Meteo の利用規約](https://open-meteo.com/en/terms)、[Tomorrow.io の利用規約](https://www.tomorrow.io/terms-of-service/)
