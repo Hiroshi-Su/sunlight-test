@@ -184,6 +184,7 @@ const roomUi = mode === 'room'
     onFishJump: () => room?.fishJump(),
     fishToJump: () => room?.fishToJump ?? null,
     fishPos: () => room?.fishPos ?? null,
+    currentView: () => room?.currentView(),
   })
   : null;
 if (roomUi) {
@@ -197,7 +198,8 @@ const buildRoom = (view?: RoomView) =>
     view, gpu: webgpu, resolution: roomUi?.resolution, calibration: roomUi?.calibration, guide: el('roomGuide', HTMLCanvasElement), trails: trailLayer,
     mesh: roomMesh(roomUi?.settings.roomModel ?? 'box'),
   });
-if (mode === 'room') { room = buildRoom(); if (roomUi) room.setGuides(roomUi.guides); }
+// 保存した視点（「今の設定を既定にする」で保存したマウスの視点）があれば、そこから始める
+if (mode === 'room') { room = buildRoom(roomUi?.savedView); if (roomUi) room.setGuides(roomUi.guides); }
 if (room) addEventListener('resize', () => room?.resize());
 // 開発サーバーだけ：動作確認のスクリプトから room の視点を動かせるようにする
 if (import.meta.env.DEV) Object.assign(window, { __room: () => room, __trails: () => trailLayer });

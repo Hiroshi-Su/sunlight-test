@@ -907,7 +907,13 @@ export interface ViewCalibration {
   eyeDistM: number;
   eyeHeightM: number;
   eyeXM: number;
+  /** マウスで動かす視点（free）のときの、水平線の高さ（画面の上端 0 〜 下端 1）。視点を傾けず、レンズを上下にずらして決める（壁の縦の線はまっすぐのまま）。
+   *  0.5 が画面の真ん中。現地に合わせた視点（fixed）では使わない（目の高さと投影面で決まる） */
+  horizonPos?: number;
 }
+
+/** 水平線の高さの既定（画面の上から 3/4。真ん中より、下半分のさらに半分だけ下） */
+export const DEFAULT_HORIZON_POS = 0.75;
 
 /** 部屋の大きさから決める、パース合わせの初期値（マウスで動かす前の視点とほぼ同じ見え方） */
 export function defaultCalibration(room: RoomGeometry): ViewCalibration {
@@ -918,6 +924,7 @@ export function defaultCalibration(room: RoomGeometry): ViewCalibration {
     planeWidthM, planeHeightM: 0, planeBottomM: Math.max(0, eyeHeightM - (planeWidthM * 9) / 32 / 2), planeDepthM: 0, planeXM: 0,
     planeYawDeg: 0, planePitchDeg: 0, planeRollDeg: 0,
     eyeDistM: room.depthM * 0.4, eyeHeightM, eyeXM: 0,
+    horizonPos: DEFAULT_HORIZON_POS,
   };
 }
 

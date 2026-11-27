@@ -5,7 +5,7 @@ import type { Clock } from '../clock.ts';
 import { mountCalibMode } from './calib-mode.ts';
 import { WINDOW_SIDES, WINDOW_SIDE_LABEL, type WindowSide } from '../config.ts';
 import { PALETTE_KELVIN_ALTS, PALETTE_SKY_ALTS, type PaletteTable, defaultPalette, kelvinAt, setPalette } from '../palette.ts';
-import { EXHIBIT_SIZE, type GuideOptions, LIGHT_KINDS, type LightKind, MAX_BLOBS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_PRISMS, type MoonSettings, type OrganicLook, PRISM_MOTIONS, PRISM_PATTERNS, type Openings, WINDOW_TOPS, type WindowTop, ROUND_OPENS, GLASS_FACES, GLASS_KINDS, GLASS_SURFACES, type GlassFace, TEX_SURFACES, type TexSurface, type SurfaceTexture, MAX_TEX_PARTS, type GlassKind, type GlassSpec, type GlassSurface, LIGHTHOUSE_DEFAULTS, LIGHTHOUSE_MODES, STAR_DEFAULTS, starWeight, SKY_LOOKS, type SkyLook, SEA_HORIZONS, type SeaHorizon, POOL_SEAS, type PoolSea, PERF_DEFAULTS, type PerfSettings, type LighthouseMode, lighthouseWeight, MOON_MODES, MOON_PHASE_PREVIEWS, SEA_WAVES, type SeaWaves, SHIMMER_ANCHORS, SHIMMER_COLOR_MODES, CURTAIN_FUSES, CURTAIN_SOURCES, type PrismMotion, type PrismPattern, type PrismSettings, SPOT_MODES, TRAIL_COLOR_MODES, type TrailSettings, type RoomGeometry, type RoomOutput, type RoomRenderSettings, type RoomResolution, type SpotLight, type SpotMode, type SpotSettings, type ViewCalibration, type WindowGeometry, defaultCalibration } from '../room/scene.ts';
+import { EXHIBIT_SIZE, type GuideOptions, LIGHT_KINDS, type LightKind, MAX_BLOBS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_PRISMS, type MoonSettings, type OrganicLook, PRISM_MOTIONS, PRISM_PATTERNS, type Openings, WINDOW_TOPS, type WindowTop, ROUND_OPENS, GLASS_FACES, GLASS_KINDS, GLASS_SURFACES, type GlassFace, TEX_SURFACES, type TexSurface, type SurfaceTexture, MAX_TEX_PARTS, type GlassKind, type GlassSpec, type GlassSurface, LIGHTHOUSE_DEFAULTS, LIGHTHOUSE_MODES, STAR_DEFAULTS, starWeight, SKY_LOOKS, type SkyLook, SEA_HORIZONS, type SeaHorizon, POOL_SEAS, type PoolSea, PERF_DEFAULTS, type PerfSettings, type LighthouseMode, lighthouseWeight, MOON_MODES, MOON_PHASE_PREVIEWS, SEA_WAVES, type SeaWaves, SHIMMER_ANCHORS, SHIMMER_COLOR_MODES, CURTAIN_FUSES, CURTAIN_SOURCES, type PrismMotion, type PrismPattern, type PrismSettings, SPOT_MODES, TRAIL_COLOR_MODES, type TrailSettings, type RoomGeometry, type RoomOutput, type RoomRenderSettings, type RoomResolution, type SpotLight, type SpotMode, type SpotSettings, type ViewCalibration, type WindowGeometry, type RoomView, defaultCalibration } from '../room/scene.ts';
 import { SCENES, findScene } from '../scenes/index.ts';
 import type { SceneDef } from '../scenes/types.ts';
 import type { SolarState } from '../solar.ts';
@@ -22,6 +22,7 @@ import { FISH_MODELS } from '../room/fish-files.ts';
 import { defaultPlants } from '../room/plants.ts';
 import { PLANT_MODELS } from '../room/plant-files.ts';
 import { mountTimeControls } from './time-controls.ts';
+import { Vector3 } from 'three';
 import { DAY_KIND_LABEL, WEATHER_MODES, type Weather, type WeatherMode, madeWeather } from '../weather.ts';
 import { type LiveWeather, metAsWeather } from '../met-norway.ts';
 
@@ -129,6 +130,8 @@ export interface RoomUiHooks {
   onGuides(g: GuideOptions): void;
   /** 部屋の設定を保存する（config/room.json） */
   save(file: RoomSettingsFile): Promise<void>;
+  /** 今のマウスで動かした視点（保存に入れる。部屋がまだないときは undefined） */
+  currentView?(): RoomView | undefined;
   /** 「会場の値を入れる」で入れる値（非公開の会場のデータがあるときだけ。src/main.ts） */
   venuePreset?: VenuePreset | null;
   /** 選べる場所（緯度経度）。.env の緯度経度（設置場所）と config/site.json の場所 */
@@ -199,7 +202,12 @@ export function mountRoomUi(
   const gui = new GUI({ container: el('room-panel', HTMLElement), width: 380, title: 'room' });
   ignoreSliderWheel(gui.domElement);
 
-  // 保存（パネルのいちばん上）。現地で合わせた値を config/room.json に書き、次に開いたときに読む
+  // 今のマウスで動かした視点（保存する形：位置と見ている点の [x, y, z]）
+  const viewNow = (): { camera: number[]; target: number[] } | undefined => {
+    const v = hooks.currentView?.();
+    return v ? { camera: v.camera.toArray(), target: v.target.toArray() } : undefined;
+  };
+  // 保存（パネルのいちばん上）。現地で合わせた値と、マウスで動かした視点を config/room.json に書き、次に開いたときにその設定・視点から始める
   const saveState = { text: saved ? '保存した設定（config/room.json）を読み込んだ' : '保存した設定はない（既定の値）' };
   const doSave = async (): Promise<string> => {
     saveState.text = '保存中…';
@@ -211,7 +219,7 @@ export function mountRoomUi(
     }
     return saveState.text;
   };
-  gui.add({ run: doSave }, 'run').name('部屋の設定を保存（config/room.json）');
+  gui.add({ run: doSave }, 'run').name('今の設定を既定にする（視点も保存。config/room.json）');
   gui.add(saveState, 'text').name('保存').disable().listen();
 
   // 窓：左の壁・右の壁（どちらも壁いっぱい）はそれぞれあり・なし、天井はなし・天井いっぱい・天窓（天井の一部）のどれか。いくつでも組み合わせられる。
@@ -349,7 +357,8 @@ export function mountRoomUi(
       return [g, { ...t, image: ROOM_TEXTURES.some((x) => x.id === t.image) ? t.image : 'none' }];
     })) as Record<TexSurface, SurfaceTexture>,
     // STEP の部品ごとの画像（部屋の形 → 部品の名前 → 画像）。この PC にない画像は「なし」（向きの画像のまま）
-    partTextures: Object.fromEntries(Object.entries(r0.partTextures ?? {}).map(([model, parts]) => [model, Object.fromEntries(Object.entries(parts).map(([name, t]) =>
+    // 既定が空なので、保存した値は mergeKnown を通さずに読む（通すと、既定にない部屋の形・部品の名前が全部捨てられる）
+    partTextures: Object.fromEntries(Object.entries(savedPartTextures(saved)).map(([model, parts]) => [model, Object.fromEntries(Object.entries(parts).map(([name, t]) =>
       [name, { ...t, sizeM: t.sizeM ?? 1, gain: t.gain ?? 1, image: ROOM_TEXTURES.some((x) => x.id === t.image) ? t.image : 'none' }]))])),
     glass: Object.fromEntries(GLASS_FACES.map((f) => [f, q.has('glass') ? (q.get('glass') ?? '').split(',').includes(f) : !!r0.glass[f]])) as Record<GlassFace, boolean>,
     // プリズム：保存した値の出し方・動き方が選択肢になければ既定にする
@@ -505,7 +514,11 @@ export function mountRoomUi(
       calibChanged();
     } }, 'run').name(`会場の値を入れる（${preset.label}）`);
   }
-  fp.add(calib, 'mode', { 'マウスで自由に動かす': 'free', '現地に合わせた視点（固定）': 'fixed' }).name('視点').onChange(calibChanged);
+  fp.add(calib, 'mode', { 'マウスで自由に動かす': 'free', '現地に合わせた視点（固定）': 'fixed' }).name('視点').onChange((m: string) => { cHorizon.show(m === 'free'); calibChanged(); });
+  // 水平線の高さ（マウスで動かす視点のとき）。?horizon=0.75 でも決められる
+  if (q.has('horizon') && Number.isFinite(Number(q.get('horizon')))) calib.horizonPos = Number(q.get('horizon'));
+  const cHorizon = fp.add(calib, 'horizonPos', 0.05, 0.95, 0.01).name('水平線の高さ（画面の上 0 〜 下 1。0.5 が真ん中）').onChange(calibChanged);
+  cHorizon.show(calib.mode === 'free');
   const calibCtl = [
     fp.add(calib, 'planeWidthM', 0.5, 40, 0.01).name('投影面：幅（m）'),
     fp.add(calib, 'planeHeightM', 0, 20, 0.01).name('投影面：高さ（m、0 で画面の縦横比から）'),
@@ -520,7 +533,7 @@ export function mountRoomUi(
     fp.add(calib, 'eyeXM', -20, 20, 0.01).name('目の位置：左右（m、右が正）'),
   ];
   calibCtl.forEach((c) => c.onChange(calibChanged));
-  fp.add({ run: () => { Object.assign(calib, { ...defaultCalibration(room), mode: calib.mode }); calibCtl.forEach((c) => c.updateDisplay()); calibChanged(); } }, 'run').name('投影面と目の位置を初期値に戻す');
+  fp.add({ run: () => { Object.assign(calib, { ...defaultCalibration(room), mode: calib.mode, horizonPos: calib.horizonPos }); calibCtl.forEach((c) => c.updateDisplay()); calibChanged(); } }, 'run').name('投影面と目の位置を初期値に戻す');
 
   // 合わせるための線：部屋の辺（白）・床の格子（青）・窓（緑）・スクリーン（黄）・ライト（橙）
   const guides: GuideOptions = { ...base.guides, show: on('guides', base.guides.show) };
@@ -1170,6 +1183,8 @@ export function mountRoomUi(
       version: 1, windowSide: state.side, room: { ...room }, window: { ...win }, render, screenScene: screen.id,
       spot: { ...spot, lights: spot.lights.map((l) => ({ ...l })) },
       resolution: { ...resolution, upscale: look.upscale, fps: pace.fps }, palette: { kelvin: [...pal.kelvin], sky: pal.sky.map((c) => ({ ...c })) }, calibration: { ...calib }, guides: { ...guides }, warp: { ...warpPct },
+      // マウスで動かした視点（次に開いたとき、この視点から始める）
+      ...(viewNow() ? { view: viewNow() } : {}),
     };
   };
 
@@ -1207,6 +1222,8 @@ export function mountRoomUi(
     get room(): RoomGeometry { return { ...room }; },
     /** パース合わせの視点 */
     get calibration(): ViewCalibration { return { ...calib }; },
+    /** 保存した視点（マウスで動かした視点。保存していなければ undefined） */
+    savedView: savedViewOf(saved),
     /** 合わせるための線 */
     get guides(): GuideOptions { return { ...guides }; },
     /** 四隅の位置合わせ */
@@ -1385,6 +1402,30 @@ export function defaultWindow(c: WindowChoice, room: RoomGeometry, configWindow:
  * room モードのパネルの既定値（保存したファイルと同じ形）。開いたときの既定：窓なし（左右の壁・天井とも白い壁）、
  * 水盤はオン（水盤で跳ね返った光はオフ）、波の強さ 0.3、雲の影はオフ（ROOM_DEFAULTS）
  */
+/** 保存した視点（view: { camera: [x, y, z], target: [x, y, z] }）。ない・形が違うときは undefined */
+export function savedViewOf(saved: unknown): RoomView | undefined {
+  const v = (saved as { view?: { camera?: unknown; target?: unknown } } | null)?.view;
+  const vec = (a: unknown): Vector3 | null => (Array.isArray(a) && a.length === 3 && a.every((x) => typeof x === 'number' && Number.isFinite(x)) ? new Vector3(a[0], a[1], a[2]) : null);
+  const camera = vec(v?.camera), target = vec(v?.target);
+  return camera && target ? { camera, target } : undefined;
+}
+
+/** 保存した部品ごとの画像（render.partTextures：部屋の形の id → 部品の名前 → 画像）。形の違う所は捨てる */
+export function savedPartTextures(saved: unknown): Record<string, Record<string, SurfaceTexture>> {
+  const raw = (saved as { render?: { partTextures?: unknown } } | null)?.render?.partTextures;
+  const out: Record<string, Record<string, SurfaceTexture>> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [model, parts] of Object.entries(raw as Record<string, unknown>)) {
+    if (!parts || typeof parts !== 'object') continue;
+    for (const [name, t] of Object.entries(parts as Record<string, unknown>)) {
+      const o = t as Partial<SurfaceTexture> | null;
+      if (!o || typeof o.image !== 'string') continue;
+      (out[model] ??= {})[name] = { image: o.image, sizeM: typeof o.sizeM === 'number' && o.sizeM > 0 ? o.sizeM : 1, gain: typeof o.gain === 'number' && o.gain >= 0 ? o.gain : 1 };
+    }
+  }
+  return out;
+}
+
 export function codeDefaults(room: RoomGeometry, configWindow: WindowGeometry) {
   return {
     version: 1 as const,

@@ -21,7 +21,7 @@ import type { Backend } from '../stage.ts';
 import { RoomCore } from './core.ts';
 import { GlRoomRenderer, type RoomRenderer } from './gl.ts';
 import { GpuRoomRenderer } from './gpu.ts';
-import { type RoomGeometry, type RoomInput, type RoomRenderSettings, type RoomView, type ViewCalibration, calibratedCamera, spotPose } from './model.ts';
+import { DEFAULT_HORIZON_POS, type RoomGeometry, type RoomInput, type RoomRenderSettings, type RoomView, type ViewCalibration, calibratedCamera, spotPose } from './model.ts';
 import { type TrailLayer, trailSceneColor } from './trails.ts';
 
 export * from './model.ts';
@@ -114,8 +114,8 @@ export function createRoomScene(
     const k = res.output === 'view' ? devicePixelRatio : 1;
     trails?.setSize(out.width * k, out.height * k);
     camera.aspect = aspect;
-    camera.updateProjectionMatrix();
     if (calib.mode === 'fixed') applyCalibration();
+    else applyFreeProjection();
   }
   let aspect = 1;
   let calib: ViewCalibration = opts.calibration ? { ...opts.calibration } : ({ mode: 'free' } as ViewCalibration);
@@ -126,6 +126,14 @@ export function createRoomScene(
     camera.quaternion.copy(c.quaternion);
     camera.updateMatrixWorld();
     camera.projectionMatrix.makePerspective(c.left, c.right, c.top, c.bottom, camera.near, camera.far);
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  }
+  // マウスで動かす視点：レンズを上下にずらして、まっすぐ前を見たときの水平線を画面の horizonPos の高さにする（視点は傾けない）。
+  // 投影の行列の (1, 2) の成分が、画面の中心を上下にずらす量（正規化した画面の座標で、水平線の高さは −この値）
+  function applyFreeProjection(): void {
+    camera.updateProjectionMatrix();
+    const h = Math.min(0.98, Math.max(0.02, Number.isFinite(calib.horizonPos) ? calib.horizonPos! : DEFAULT_HORIZON_POS));
+    camera.projectionMatrix.elements[9] = 2 * h - 1;
     camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
   }
   resize();
@@ -150,11 +158,13 @@ export function createRoomScene(
     calib = { ...next };
     controls.enabled = calib.mode === 'free';
     if (calib.mode === 'fixed') applyCalibration();
-    else if (wasFixed) {
-      camera.position.copy(freeView.camera);
-      controls.target.copy(freeView.target);
-      camera.updateProjectionMatrix();
-      controls.update();
+    else {
+      if (wasFixed) {
+        camera.position.copy(freeView.camera);
+        controls.target.copy(freeView.target);
+        controls.update();
+      }
+      applyFreeProjection();
     }
   }
   setCalibration(calib);
@@ -163,11 +173,14 @@ export function createRoomScene(
   let guideOpts: GuideOptions = { show: false, gridM: 1 };
   let guideDrawn = false;
   function render(input: RoomInput, settings: RoomRenderSettings): void {
+    let lowered = 0;
     if (calib.mode === 'fixed') applyCalibration();
     else {
       controls.update();
       freeView.camera.copy(camera.position);
       freeView.target.copy(controls.target);
+      lowered = horizonDrop();
+      camera.position.y -= lowered;
     }
     camera.updateMatrixWorld();
     renderer.render(core.frame(input, settings, camera));
@@ -175,6 +188,19 @@ export function createRoomScene(
     trails?.render(camera, settings.trails, room,
       trailSceneColor(input.lightColor, input.solar.sun.altitude, settings.spot, core.spotOn));
     drawGuides(settings);
+    // マウスで動かす視点の位置は、下げる前に戻す（下げる量は毎フレーム、視点の位置から決め直す）
+    if (lowered) { camera.position.y += lowered; camera.updateMatrixWorld(); }
+  }
+
+  // 水平線を下げた分（レンズを上にずらした分）、描くときだけ目を下げる量（m）。部屋の手前の面での画面の枠が、ずらす前と同じになるようにする
+  // （レンズだけずらすと、手前の面の上の縁より上の、部屋の外が写る）。部屋の中にいるとき（手前の面より奥）は、どこを見ても部屋の面が写るので下げない
+  function horizonDrop(): number {
+    const shift = camera.projectionMatrix.elements[9]; // 2 × 水平線の高さ − 1
+    if (shift <= 0) return 0;
+    const ahead = camera.position.z; // 部屋の手前の面（z = 0）までの距離。z が正なら部屋の外（手前）にいる
+    if (ahead <= 0) return 0;
+    const tanHalf = 1 / Math.max(1e-6, camera.projectionMatrix.elements[5]);
+    return Math.min(camera.position.y - 0.05, ahead * shift * tanHalf);
   }
 
   // ---- 合わせるための線：部屋の辺・床の格子・窓・スクリーン・ライトの位置を、カメラから見た位置に描く ----
