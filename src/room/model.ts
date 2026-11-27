@@ -38,6 +38,8 @@ export interface RoomInput {
   sky: { top: RGB; bottom: RGB };
   /** スクリーンに映す映像（映さないときは null） */
   screen?: RoomScreenImage | null;
+  /** 星空の向き：地方恒星時（度）と見る場所の緯度（度）。なければ星を描かない */
+  stars?: { lstDeg: number; latDeg: number };
 }
 
 /** 画面の設定（パネルから変える） */
@@ -85,6 +87,8 @@ export interface RoomRenderSettings {
   glassSpecs: Record<GlassFace, GlassSpec>;
   /** 面に貼る画像（テクスチャ。面のまとまりごと。src/room/textures.ts） */
   textures: Record<TexSurface, SurfaceTexture>;
+  /** STEP の部品ごとに貼る画像（部屋の形の id → 部品の名前 → 画像）。画像が none の部品は、向きのまとまり（textures）の画像のまま */
+  partTextures?: Record<string, Record<string, SurfaceTexture>>;
   /** 正弦波の海と FFT の海を並べて比べる（海を窓の奥行きの真ん中で分け、手前側：正弦波、奥側：FFT。WebGPU のとき） */
   seaCompare: boolean;
   /** 窓の外の海面の、描かない細かいさざ波の粗さ（傾きの 2 乗平均）。大きいほど太陽のきらめきが広い帯になる */
@@ -141,6 +145,8 @@ export interface RoomRenderSettings {
   moon: MoonSettings;
   /** 灯台の光（夜に、沖の灯台の光の帯が海の上を水平に回る） */
   lighthouse: LighthouseSettings;
+  /** 星空（夜に、窓・ガラス越しに見える空に星を描く） */
+  stars: StarSettings;
   /** 水盤を泳ぐ魚（src/room/fish.ts） */
   fish: FishSettings;
   /** 水盤に置く植物（最大 4 つ。src/room/plants.ts） */
@@ -260,6 +266,60 @@ export function lighthouseProfile(w: { x: number; y: number; z: number }, angle:
 }
 
 /**
+ * 星空。窓・ガラス越しに見える夜空に、計算で作った星を描く（星の表から読むのではない）。
+ * 星の並びは日時と緯度から回り、北極星のあたりを中心に 1 日で 1 周する。部屋を照らす光には入れない（見える空だけ）
+ */
+export interface StarSettings {
+  on: boolean;
+  /** 明るさの倍率（1 で、いちばん明るい星が露出をかけた後に約 0.9 の白） */
+  strength: number;
+  /** 星の多さ（空の立方体の 1 面を何個に区切るか。区切り 1 つに星 1 つ。40 で全天に約 1 万個、そのほとんどは暗い） */
+  density: number;
+  /** またたきの強さ（0 でまたたかない） */
+  twinkle: number;
+  /** 本物の星の並びで描く（星の表、5.8 等級まで約 4000 個。src/room/sky.ts）。オフで計算で作った星だけ */
+  catalog: boolean;
+  /** 星座の線の濃さ（0 で描かない。本物の星の並びのときだけ） */
+  lines: number;
+  /** 天の川の明るさ（0 で描かない。本物の星の並びのときだけ） */
+  milkyWay: number;
+  /** 本物の星の並びのとき、計算で作った星を暗い星として足す明るさ（0 で足さない） */
+  faint: number;
+  /** 点き始める・最大になる太陽の高度（度） */
+  onAltDeg: number;
+  fullAltDeg: number;
+}
+
+export const STAR_DEFAULTS: StarSettings = { on: false, strength: 1, density: 40, twinkle: 0.3, catalog: true, lines: 0.5, milkyWay: 1, faint: 0.25, onAltDeg: -4, fullAltDeg: -14 };
+
+/** 星の見え方（0〜1）。太陽の高度が onAltDeg から fullAltDeg へ下がる間に、なめらかに見えてくる */
+export function starWeight(st: StarSettings, sunAltDeg: number): number {
+  if (!st.on) return 0;
+  const span = st.onAltDeg - st.fullAltDeg;
+  const t = span > 0 ? (st.onAltDeg - sunAltDeg) / span : sunAltDeg <= st.fullAltDeg ? 1 : 0;
+  const c = Math.min(1, Math.max(0, t));
+  return c * c * (3 - 2 * c);
+}
+
+/**
+ * 赤道座標の 3 つの軸（赤経 0°・赤経 90° の天の赤道の向き、天の北極）を、部屋の座標の向きにする。
+ * 地方恒星時 lstDeg・緯度 latDeg（度）。向きの決め方は moonDirection と同じ（スクリーンの向き facingAzimuth から測る）
+ */
+export function starAxes(lstDeg: number, latDeg: number, facingAzimuth: number): [THREE.Vector3, THREE.Vector3, THREE.Vector3] {
+  const r = Math.PI / 180;
+  const sl = Math.sin(latDeg * r), cl = Math.cos(latDeg * r);
+  const sf = Math.sin(facingAzimuth * r), cf = Math.cos(facingAzimuth * r);
+  // 東・北・上の成分 → 部屋の座標
+  const world = (e: number, n: number, up: number): THREE.Vector3 => new THREE.Vector3(e * cf - n * sf, up, -(n * cf + e * sf));
+  // 赤緯 0 の星（時角 ha）：東 = −sin ha、北 = −cos ha·sin φ、上 = cos ha·cos φ
+  const eq = (haDeg: number): THREE.Vector3 => {
+    const sh = Math.sin(haDeg * r), ch = Math.cos(haDeg * r);
+    return world(-sh, -ch * sl, ch * cl);
+  };
+  return [eq(lstDeg), eq(lstDeg - 90), world(0, cl, sl)];
+}
+
+/**
  * 月明かり。太陽が沈むと、太陽の代わりに「月」が窓から光を差し込み（影の縁・照り返し・水盤の揺らぎ・雲の影は太陽と同じ計算）、
  * 夜空も明るくなる。月の位置は実際の月ではなく、ここで決める（実際の月は出ていない夜や細い夜があり、いつも月夜にはならないため）
  */
@@ -345,6 +405,9 @@ export type GlassFace = (typeof GLASS_FACES)[number];
 /** 天井の窓：none = なし、full = 天井いっぱい、skylight = 天窓（天井の中央の一部） */
 export const WINDOW_TOPS = ['none', 'full', 'skylight'] as const;
 export type WindowTop = (typeof WINDOW_TOPS)[number];
+/** 式で描く角の丸み（R の部分）を窓にするか：keep = 残す、either = となりの面のどちらかが窓なら、both = となりの面が両方とも窓なら、all = いつも */
+export const ROUND_OPENS = ['keep', 'either', 'both', 'all'] as const;
+export type RoundOpen = (typeof ROUND_OPENS)[number];
 export interface Openings {
   left: boolean;
   right: boolean;
@@ -352,6 +415,8 @@ export interface Openings {
   /** 天窓の幅（左右、m）と奥行き（m） */
   skyWidthM: number;
   skyDepthM: number;
+  /** R の部分（式で描く角の丸み）を窓にするか */
+  rounds: RoundOpen;
 }
 
 /** ガラスの種類：float = 普通の板ガラス（鉄分でわずかに緑）、lowIron = 高透過ガラス（ほぼ無色）、tinted = 色付きガラス（色を選ぶ） */
@@ -379,6 +444,8 @@ export interface GlassSpec {
 
 /** 画像を貼れる面のまとまり（読み込んだ部屋の形の面は、向きで右・左・天井・床・手前・奥に分け、柱などの部屋の中の物は objects） */
 export const TEX_SURFACES = ['right', 'left', 'ceiling', 'floor', 'front', 'back', 'objects'] as const;
+/** 部品ごとに画像を貼れる部品の数（先頭からこの数まで）。シェーダーの画像の設定は、向きのまとまり 7 つの後ろに部品の分を並べる */
+export const MAX_TEX_PARTS = 8;
 export type TexSurface = (typeof TEX_SURFACES)[number];
 export interface SurfaceTexture {
   /** 画像のファイル名（src/private/textures/）。none = 貼らない（白い壁・床のまま） */
@@ -483,6 +550,7 @@ export interface PrismSettings {
   organic: PrismOrganic;
   blobs: PrismBlobs;
   shimmer: PrismShimmer;
+  curtain: PrismCurtain;
 }
 
 /** 日だまりの中の虹色の筋（演出寄り） */
@@ -627,6 +695,50 @@ export interface PrismBlobs extends OrganicLook {
  * H：水のきらめき（A〜G と重ねられる）。日なたの中に、水底に映る光のような網目の線を重ねる。線の縁は虹色にずれ、
  * 線のまわりには薄い膜のような虹色がにじむ。網目はゆっくり形を変える。長さは窓の面の上で測る
  */
+/**
+ * I：光のカーテン。雲のすき間を通った日差しが、部屋の空気の中で光の筋（カーテン）として見え、落ちた所だけが日なたになる。
+ * 筋は日差しと同じ向き（太陽の向きに平行）。日なたに重ねる H（水のきらめき）は、カーテンの先にだけ出る
+ */
+export interface PrismCurtain {
+  on: boolean;
+  /** 日が差す所の割合（0〜1。雲のすき間の多さ） */
+  amount: number;
+  /** すき間 1 つの幅（m） */
+  sizeM: number;
+  /** すき間の細長さ（1 = 丸。大きいほど、太陽の方位に垂直な向きに伸びたカーテンになる） */
+  stretch: number;
+  /** 縁のやわらかさ（0〜1） */
+  soft: number;
+  /** カーテンの外に残る日差しの割合（0 = 雲に隠れて日が当たらない） */
+  shade: number;
+  /** すき間の形が変わる速さ */
+  speed: number;
+  /** 空気の中の光の筋の濃さ（0 で筋は見えず、日なたの模様だけ） */
+  air: number;
+  /** 筋が太陽の側から見ると明るく見える度合い（0 = どの向きから見ても同じ、0.9 = 太陽の側から見るととても明るい） */
+  forward: number;
+  /**
+   * H（水のきらめき）と融合する。どちらも、きらめきの網目をカーテンと同じ空の面に置いて日差しの向きに写し、カーテンと同じ時計で動かす。
+   * 空気の中の筋にも網目の明暗と虹色を掛ける（カーテンの中を揺れる光の筋が走る）。
+   * off = 融合しない、curtain = カーテン主体（カーテンの先だけ日なた。ほかは影）、shimmer = H 主体（影を出さない。日なたぜんたいがきらめき）
+   */
+  fuse: CurtainFuse;
+  /** 光の出どころ（sun = 日差し：昼は太陽、夜は月の向きから差し、日なたをカーテンの模様で切り抜く。above = 真上の別の光：日差しとは別に、真上から真下へ降りる。日差しはそのまま） */
+  source: CurtainSource;
+  /** 真上の光の明るさ（日差しの最大の明るさに対する割合）と色（#rrggbb） */
+  aboveStrength: number;
+  aboveColor: string;
+  /** 真上の光のとき、すき間を伸ばす向き（度。0 = 奥行きの向き、90 = 左右の向き） */
+  aboveAngleDeg: number;
+  /** 真上の光のとき、天井・壁をすり抜けて部屋の中に降りる（false なら窓・ガラスを通る所だけ。天井の窓がなければ届かない） */
+  aboveThrough: boolean;
+}
+
+export const CURTAIN_FUSES = ['off', 'curtain', 'shimmer'] as const;
+export const CURTAIN_SOURCES = ['sun', 'above'] as const;
+export type CurtainSource = (typeof CURTAIN_SOURCES)[number];
+export type CurtainFuse = (typeof CURTAIN_FUSES)[number];
+
 export interface PrismShimmer {
   on: boolean;
   /** 重ねる強さ（0 = 日なたそのまま、1 = 網目の明暗をそのまま） */

@@ -9,6 +9,8 @@ import {
   applyEnvToSiteConfig, parseAppConfig, parseSiteConfig, parseVisualsConfig,
 } from '../src/config.ts';
 import { EXIT_CONFIG_ERROR } from './exit-codes.ts';
+import { checkUserAgent, liveWeather } from '../src/met-norway.ts';
+import { type MetFetcher, startMetFetcher } from './weather.ts';
 
 // ビルド後は dist-electron/main.js から実行される
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -244,7 +246,7 @@ function readRoomSettings(): unknown {
 }
 
 ipcMain.on(IPC.bootstrap, (e) => {
-  const boot: Bootstrap = { mode, site: siteConfig, visuals: visualsConfig, room: readRoomSettings() };
+  const boot: Bootstrap = { mode, site: siteConfig, visuals: visualsConfig, room: readRoomSettings(), weather: currentWeather() };
   e.returnValue = boot;
 });
 ipcMain.handle(IPC.saveRoom, (e, file: unknown) => {
@@ -354,7 +356,38 @@ void app.whenReady().then(() => {
   screen.on('display-metrics-changed', () => logDisplays('display-metrics-changed'));
   createWindow();
   startTimers();
+  startWeather();
 });
+
+// ---- 気象データ（MET Norway の予報。config/app.json の weatherSource が met のときだけ取りに行く）----
+// 取れた予報は data/weather-cache.json に保存し、起動し直しても Expires と 3 時間の間隔を守る。
+// 描画側へは、今の時刻の値（予報を前後の時刻の間でつないだもの）を 1 分ごとと、新しい予報を取れたときに送る
+const WEATHER_CACHE = join(ROOT, 'data', 'weather-cache.json');
+let metFetcher: MetFetcher | null = null;
+function currentWeather(): ReturnType<typeof liveWeather> {
+  return metFetcher ? liveWeather(metFetcher.cache(), Date.now()) : null;
+}
+function sendWeather(): void {
+  if (win && !win.isDestroyed()) win.webContents.send(IPC.weather, currentWeather());
+}
+function startWeather(): void {
+  if (appConfig.weatherSource !== 'met') return;
+  const ua = process.env['MET_NORWAY_USER_AGENT'];
+  const bad = checkUserAgent(ua);
+  if (bad) {
+    log('weather-disabled', { source: 'met', reason: bad });
+    return;
+  }
+  metFetcher = startMetFetcher({
+    userAgent: ua!.trim(),
+    latitude: site.latitude,
+    longitude: site.longitude,
+    cacheFile: WEATHER_CACHE,
+    log,
+    onUpdate: () => sendWeather(),
+  });
+  setInterval(sendWeather, 60_000);
+}
 
 // ---- 表示の倍率 ----
 // つながっている画面と、それぞれの倍率（1 = 1 画素 = 1 画素、Retina や Windows の 200% なら 2）。

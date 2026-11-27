@@ -14,6 +14,8 @@ const bridge: SoracityBridge = {
   heartbeat: (data) => ipcRenderer.send(IPC.heartbeat, data),
   setMode: (mode) => ipcRenderer.send(IPC.setMode, mode),
   report: (type, data = {}) => ipcRenderer.send(IPC.report, { type, ...data }),
+  weather: boot.weather,
+  onWeather: (cb) => { ipcRenderer.on(IPC.weather, (_e, w) => cb(w as Parameters<typeof cb>[0])); },
 };
 
 contextBridge.exposeInMainWorld('soracity', bridge);

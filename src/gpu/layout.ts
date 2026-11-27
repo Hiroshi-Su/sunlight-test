@@ -3,7 +3,7 @@
 // 毎フレーム、同じ並びでバッファに書き込む。並べ方は WGSL の storage バッファの規則（型ごとの整列）に従う。
 import * as THREE from 'three';
 
-export type FieldType = 'f32' | 'vec2f' | 'vec3f' | 'vec4f' | 'mat4x4f' | `array<f32, ${number}>` | `array<vec2f, ${number}>` | `array<vec3f, ${number}>`;
+export type FieldType = 'f32' | 'vec2f' | 'vec3f' | 'vec4f' | 'mat4x4f' | `array<f32, ${number}>` | `array<vec2f, ${number}>` | `array<vec3f, ${number}>` | `array<vec4f, ${number}>`;
 
 export interface Field {
   name: string;
@@ -39,11 +39,12 @@ function typeOf(name: string, v: unknown): FieldType {
   if (v instanceof Float32Array) return `array<f32, ${v.length}>`;
   if (Array.isArray(v) && v.length > 0 && v[0] instanceof THREE.Vector2) return `array<vec2f, ${v.length}>`;
   if (Array.isArray(v) && v.length > 0 && v[0] instanceof THREE.Vector3) return `array<vec3f, ${v.length}>`;
+  if (Array.isArray(v) && v.length > 0 && v[0] instanceof THREE.Vector4) return `array<vec4f, ${v.length}>`;
   throw new Error(`uniform ${name} の値の種類に対応していません`);
 }
 
 function alignOf(t: FieldType): [align: number, size: number] {
-  const m = /^array<(f32|vec2f|vec3f), (\d+)>$/.exec(t);
+  const m = /^array<(f32|vec2f|vec3f|vec4f), (\d+)>$/.exec(t);
   if (m) {
     const [a, s] = ALIGN[m[1]!]!;
     const stride = Math.ceil(s / a) * a; // 配列の要素の間隔は整列の倍数（vec3f は 16 バイトごと）
@@ -92,10 +93,11 @@ export function writeLayout(layout: Layout, uniforms: Uniforms, out: Float32Arra
     else if (v instanceof Float32Array) out.set(v, i);
     else if (Array.isArray(v)) {
       const stride = f.type.startsWith('array<vec2f') ? 2 : 4;
-      (v as (THREE.Vector2 | THREE.Vector3)[]).forEach((e, k) => {
+      (v as (THREE.Vector2 | THREE.Vector3 | THREE.Vector4)[]).forEach((e, k) => {
         out[i + k * stride] = e.x;
         out[i + k * stride + 1] = e.y;
-        if (e instanceof THREE.Vector3) out[i + k * stride + 2] = e.z;
+        if (e instanceof THREE.Vector3 || e instanceof THREE.Vector4) out[i + k * stride + 2] = e.z;
+        if (e instanceof THREE.Vector4) out[i + k * stride + 3] = e.w;
       });
     }
   }

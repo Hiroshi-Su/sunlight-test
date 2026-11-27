@@ -7,10 +7,12 @@ import * as THREE from 'three';
 import { type Layout, buildLayout, writeLayout } from '../gpu/layout.ts';
 import { FULLSCREEN_VS, FullscreenPipeline, type Gpu, MipGenerator, configureCanvas, textureCache } from '../gpu/webgpu.ts';
 import { WGSL_SIMPLEX3 } from '../scenes/shader.ts';
-import { MAX_DRAW_OBJECTS, CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type CausticPass, type RoomCore, type RoomFrame } from './core.ts';
+import { MAX_DRAW_OBJECTS, CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type CausticPass, type RoomCore, type RoomFrame, CURTAIN_DIV, shapeVariant } from './core.ts';
 import type { RoomRenderer } from './gl.ts';
-import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, type RoomScreenImage } from './model.ts';
-import { MAX_ROOM_PRIMS } from './step.ts';
+import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_TEX_PARTS, TEX_SURFACES, type RoomScreenImage } from './model.ts';
+import { MAX_FILLETS, MAX_ROOM_PRIMS } from './step.ts';
+import { MAX_SHELL_COLUMNS, MAX_SHELL_HOLES } from './step-shell.ts';
+import { SKY_H, SKY_W, skyData } from './sky.ts';
 import { TEX_LEVELS, TEX_SIZE } from './textures.ts';
 import { MODEL_TEX_SIZE } from './model-load.ts';
 import { GpuOcean, OCEAN_LODS, OCEAN_N } from './ocean.ts';
@@ -20,6 +22,7 @@ const f3 = (n: number): string => n.toFixed(4);
 const ACCUM: GPUTextureFormat = 'rgba32float';
 const CAUSTIC: GPUTextureFormat = 'r16float';
 const SCREEN: GPUTextureFormat = 'rgba8unorm';
+const CURTAIN: GPUTextureFormat = 'rgba16float';
 /** 描く物ごとの値（置く行列 16 ＋ 4）の大きさと、動的なずらしの単位 */
 const OBJ_BYTES = 80;
 const OBJ_STRIDE = 256;
@@ -40,6 +43,7 @@ const MAX_BLOBS = ${MAX_BLOBS};
 const MAX_SHIM_COLORS = ${MAX_SHIM_COLORS};
 const MAX_SHIM_PALETTE = ${MAX_SHIM_PALETTE};
 const MAX_ROOM_PRIMS = ${MAX_ROOM_PRIMS};
+const MAX_FILLETS = ${MAX_FILLETS};
 
 ${WATER_WGSL}
 
@@ -140,12 +144,473 @@ fn meshExit(o: vec3f, d: vec3f, e0: Exit) -> Exit {
     if (a < 0.0 || a > 1.0) { continue; }
     let qv = cross(s, e1);
     let b = dot(d, qv) * inv;
-    if (b < 0.0 || b > 1.0 || (info.y > 0.5 && a + b > 1.0)) { continue; }
+    if (b < 0.0 || b > 1.0 || ((i32(info.y + 0.5) & 1) == 1 && a + b > 1.0)) { continue; }
     let ti = dot(e2, qv) * inv;
     if (ti > 1e-5 && ti < e.t) { e = Exit(ti, i32(info.x + 0.5)); }
   }
   return e;
 }
+// ---- 式で描く丸み（src/room/gl.ts と同じ）。面の番号は、角の丸み 1024 + 8j + 向き、窓枠の板 1056 + 向き、窓枠の開口の内側 1064 + 向き ----
+struct Corner { ok: bool, c: vec2f, r: f32 }
+// 窓枠の開口（角の丸い四角）の、点 q（u, v）がある角の丸みの中心と半径
+fn rrCorner(q: vec2f) -> Corner {
+  let R = u.uFrameRect;
+  let hu = q.x > (R.x + R.y) * 0.5;
+  let rt = select(u.uFrameRad.z, u.uFrameRad.w, hu);
+  let rb = select(u.uFrameRad.x, u.uFrameRad.y, hu);
+  var r: f32;
+  var cv: f32;
+  if (q.y > R.w - rt) { r = rt; cv = R.w - rt; }
+  else if (q.y < R.z + rb) { r = rb; cv = R.z + rb; }
+  else { return Corner(false, vec2f(0.0), 0.0); }
+  let c = vec2f(select(R.x + r, R.y - r, hu), cv);
+  return Corner(r > 0.0 && select((q.x < c.x), (q.x > c.x), hu), c, r);
+}
+fn inRR(q: vec2f) -> bool {
+  let R = u.uFrameRect;
+  if (q.x < R.x || q.x > R.y || q.y < R.z || q.y > R.w) { return false; }
+  let k = rrCorner(q);
+  return !k.ok || length(q - k.c) <= k.r;
+}
+// 開口の中の点 p から向き d に進んで、開口の縁に出るまでの距離
+fn rrExit(p: vec2f, d: vec2f) -> f32 {
+  let R = u.uFrameRect;
+  var tu = 1e9;
+  var tv = 1e9;
+  if (d.x > 1e-9) { tu = (R.y - p.x) / d.x; } else if (d.x < -1e-9) { tu = (R.x - p.x) / d.x; }
+  if (d.y > 1e-9) { tv = (R.w - p.y) / d.y; } else if (d.y < -1e-9) { tv = (R.z - p.y) / d.y; }
+  let t = min(tu, tv);
+  if (t >= 1e9) { return 1e9; }
+  let k = rrCorner(p + d * t);
+  if (!k.ok) { return t; }
+  let m = p - k.c;
+  let a = dot(d, d);
+  let b = dot(m, d);
+  let disc = b * b - a * (dot(m, m) - k.r * k.r);
+  if (disc < 0.0) { return t; }
+  return (-b + sqrt(disc)) / a;
+}
+fn analyticExit(o: vec3f, d: vec3f, e0: Exit) -> Exit {
+  var e = e0;
+  for (var j = 0; j < MAX_FILLETS; j++) {
+    if (f32(j) >= u.uFilletCount) { break; }
+    let RR = u.uFilletR[j];
+    let eb = u.uFilletB[j];
+    let ec = u.uFilletD[j];
+    let oc = o - u.uFilletC[j];
+    // 軸に垂直な面に写した、円の中心から見た位置と向き（丸みのある側が +）
+    let m = vec2f(dot(oc, eb), dot(oc, ec));
+    let dd = vec2f(dot(d, eb), dot(d, ec));
+    let A = dot(dd, dd);
+    if (A < 1e-12) { continue; }
+    let B = dot(m, dd);
+    let disc = B * B - A * (dot(m, m) - RR.x * RR.x);
+    if (disc < 0.0) { continue; }
+    // 部屋は円柱の内側なので、円から出る所（大きい方の解）
+    let th = (-B + sqrt(disc)) / A;
+    if (th <= 1e-5 || th >= e.t) { continue; }
+    let h = m + dd * th;
+    let ha = dot(o + d * th, u.uFilletA[j]);
+    if (h.x <= 0.0 || h.y <= 0.0 || ha < RR.y || ha > RR.z) { continue; }
+    e = Exit(th, 1024 + 8 * j + i32(u.uFilletS[j].z + 0.5));
+  }
+  if (u.uFrameOn > 0.5) {
+    let sg = u.uFrameAx.y;
+    let zf = u.uFrameZ.x;
+    let zb = u.uFrameZ.y;
+    let fdir = i32(u.uFrameAx.z + 0.5);
+    var pk = dot(o, u.uFrameK);
+    let dk = dot(d, u.uFrameK);
+    var pq = vec2f(dot(o, u.uFrameU), dot(o, u.uFrameV));
+    let dq = vec2f(dot(d, u.uFrameU), dot(d, u.uFrameV));
+    var t0 = 0.0;
+    if ((pk - zf) * sg > 0.0) {
+      // 部屋の側から：板の面に着いた所が開口の外なら板、中なら開口の中を進む
+      if (dk * sg >= 0.0) { return e; }
+      let tf = (zf - pk) / dk;
+      if (tf >= e.t) { return e; }
+      let q = pq + dq * tf;
+      if (!inRR(q)) {
+        if (tf > 1e-5) { e = Exit(tf, 1056 + fdir); }
+        return e;
+      }
+      pq = q;
+      pk = zf;
+      t0 = tf;
+    }
+    let te = rrExit(pq, dq);
+    let zz = pk + dk * te;
+    if ((zz - zb) * sg > 0.0 && (zz - zf) * sg <= 0.0 && t0 + te > 1e-5 && t0 + te < e.t) { e = Exit(t0 + te, 1064 + fdir); }
+  }
+  return e;
+}
+
+// ---- 曲面の部屋（式で描く。src/room/gl.ts と同じ）----
+// 面の番号：壁は 1088 + 向き（奥の壁 5・横は +x 側 0 / −x 側 1）、天井は 1098（向き 2）。部材の厚みに当たったときは、それに 16 を足す
+// #shell
+fn shellSe(q: vec2f) -> f32 {
+  let r = max(abs(q) / u.uShellP.xy, vec2f(1e-6));
+  return pow(r.x, u.uShellP.z) + pow(r.y, u.uShellP.z) - 1.0;
+}
+struct ShellH { h: f32, g: vec2f }
+fn shellCeil(q: vec2f) -> ShellH {
+  let xa = q.x / u.uShellP.x;
+  let zb = max(-q.y, 0.0) / u.uShellP.y;
+  let zj = vec4f(1.0, zb, zb * zb, zb * zb * zb);
+  let dz = vec4f(0.0, 1.0, 2.0 * zb, 3.0 * zb * zb) / -u.uShellP.y;
+  let x2 = xa * xa;
+  let xi = vec3f(1.0, x2, x2 * x2);
+  let dx = vec3f(0.0, 2.0 * xa, 4.0 * x2 * xa) / u.uShellP.x;
+  var r = ShellH(0.0, vec2f(0.0));
+  for (var i = 0; i < 3; i++) {
+    let c = u.uShellC[i];
+    r.h += xi[i] * dot(c, zj);
+    r.g += vec2f(dx[i] * dot(c, zj), xi[i] * dot(c, dz));
+  }
+  return r;
+}
+fn shellPt(which: i32, k: i32) -> f32 {
+  if (which == 0) { return u.uShellHole[k >> 2u][k & 3]; }
+  return u.uShellWin[k >> 2u][k & 3];
+}
+// 輪郭（16 か所の値。base は何番目の値から）を |x| = u で読む
+fn shellProfile(which: i32, base: i32, uu: f32, hw: f32) -> f32 {
+  let s = asin(clamp(uu / hw, 0.0, 1.0)) * (30.0 / PI);
+  let i = min(i32(s), 14);
+  let f = s - f32(i);
+  return mix(shellPt(which, base + i), shellPt(which, base + i + 1), f);
+}
+// 柱 k の内側の面の s（高さ y で。柱は外へ弓なりに曲がる）
+fn shellBow(k: i32, y: f32) -> f32 {
+  let c = u.uShellColS[k];
+  return max(1.0, c.x + y * (c.y + y * c.z));
+}
+// p（平面の形の大きさ s の所）が柱の中か。中なら柱の番号、外なら −1
+fn shellColumnAt(p: vec3f, s: f32) -> i32 {
+  let side = select(-1.0, 1.0, p.x > 0.0);
+  let th = atan2(-p.z / u.uShellP.y, abs(p.x) / u.uShellP.x);
+  for (var k = 0; k < i32(u.uShellHW.w); k++) {
+    let c = u.uShellCol[k];
+    if (c.x != side || th < c.y || th > c.z) { continue; }
+    let si = shellBow(k, p.y);
+    if (s >= si - 1e-3 && s <= si + u.uShellColS[k].w) { return k; }
+  }
+  return -1;
+}
+// 天井の穴の中か（正で穴の中）・奥の壁の窓の中か（q = (x, y)）
+fn shellHoleF(q: vec2f) -> f32 {
+  let uu = abs(q.x);
+  var f = -1e3;
+  for (var k = 0; k < ${MAX_SHELL_HOLES}; k++) {
+    if (f32(k) >= u.uShellQ.w) { break; }
+    let hw = u.uShellHW[k];
+    if (uu > hw) { f = max(f, hw - uu); continue; }
+    f = max(f, min(hw - uu, min(q.y - shellProfile(0, 32 * k, uu, hw), shellProfile(0, 32 * k + 16, uu, hw) - q.y)));
+  }
+  return f;
+}
+fn shellWinF(q: vec2f) -> f32 {
+  let uu = abs(q.x);
+  let hw = u.uShellQ.y;
+  if (hw < 0.0) { return -1e3; }
+  return min(hw - uu, min(q.y - u.uShellQ.z, shellProfile(1, 0, min(uu, hw), hw) - q.y));
+}
+fn shellS(q: vec2f) -> f32 { return pow(max(shellSe(q) + 1.0, 0.0), 1.0 / u.uShellP.z); }
+fn shellSGrad(q: vec2f, s: f32) -> vec2f {
+  let r = abs(q) / u.uShellP.xy;
+  let n1 = u.uShellP.z - 1.0;
+  return vec2f(pow(r.x, n1) / u.uShellP.x, pow(r.y, n1) / u.uShellP.y) * sign(q) * pow(max(s, 1e-3), -n1);
+}
+fn shellOpen(face: i32, p: vec3f) -> bool {
+  if (face >= 1104) { return false; }
+  if (face >= 1096) { return shellHoleF(p.xz) >= 0.0; }
+  if (abs(p.x) <= u.uShellP.w) { return shellWinF(p.xy) >= 0.0; }
+  if (p.y >= u.uShellQ.x) { return false; }
+  return shellColumnAt(p, 1.0) < 0;
+}
+fn shellNormal(face: i32, p: vec3f) -> vec3f {
+  if (face >= 1120) {
+    let dr = face & 7;
+    if (dr == 2) { let c = shellCeil(p.xz); return normalize(vec3f(-c.g.x, 1.0, -c.g.y)); }
+    if (dr == 4) { return vec3f(0.0, 0.0, 1.0); }
+    let r = max(abs(p.xz) / u.uShellP.xy, vec2f(1e-6));
+    let n1 = u.uShellP.z - 1.0;
+    return normalize(vec3f(pow(r.x, n1) / u.uShellP.x * sign(p.x), 0.0, pow(r.y, n1) / u.uShellP.y * sign(p.z)));
+  }
+  if (face >= 1104) {
+    let dr = face & 7;
+    let E = 0.005;
+    if (dr == 2) {
+      let g = vec2f(shellHoleF(p.xz + vec2f(E, 0.0)) - shellHoleF(p.xz - vec2f(E, 0.0)), shellHoleF(p.xz + vec2f(0.0, E)) - shellHoleF(p.xz - vec2f(0.0, E)));
+      return normalize(vec3f(g.x, 1e-6, g.y));
+    }
+    if (dr == 5) {
+      let g = vec2f(shellWinF(p.xy + vec2f(E, 0.0)) - shellWinF(p.xy - vec2f(E, 0.0)), shellWinF(p.xy + vec2f(0.0, E)) - shellWinF(p.xy - vec2f(0.0, E)));
+      return normalize(vec3f(g, 1e-6));
+    }
+    if (abs(p.y - u.uShellQ.x) < 2e-3) { return vec3f(0.0, -1.0, 0.0); }
+    let side = select(-1.0, 1.0, p.x > 0.0);
+    let X = abs(p.x) / u.uShellP.x;
+    let Z = -p.z / u.uShellP.y;
+    let th = atan2(Z, X);
+    let s = shellS(p.xz);
+    let rr = length(p.xz);
+    let gth = normalize(vec3f(-side * Z / u.uShellP.x, 0.0, -X / u.uShellP.y));
+    var best = 1e9;
+    var n = vec3f(0.0, 1.0, 0.0);
+    for (var k = 0; k < i32(u.uShellHW.w); k++) {
+      let c = u.uShellCol[k];
+      if (c.x != side) { continue; }
+      if (abs(th - c.y) * rr < best) { best = abs(th - c.y) * rr; n = -gth; }
+      if (abs(th - c.z) * rr < best) { best = abs(th - c.z) * rr; n = gth; }
+      if (th >= c.y && th <= c.z) {
+        let w = u.uShellColS[k];
+        let dIn = abs(s - shellBow(k, p.y)) * u.uShellP.x;
+        if (dIn < best) {
+          best = dIn;
+          let gs = shellSGrad(p.xz, s);
+          n = -normalize(vec3f(gs.x, -(w.y + 2.0 * w.z * p.y), gs.y));
+        }
+      }
+    }
+    return n;
+  }
+  if (face >= 1096) {
+    let c = shellCeil(p.xz);
+    return normalize(vec3f(c.g.x, -1.0, c.g.y));
+  }
+  let r = abs(p.xz) / u.uShellP.xy;
+  let n1 = u.uShellP.z - 1.0;
+  let gr = vec2f(pow(r.x, n1) / u.uShellP.x, pow(r.y, n1) / u.uShellP.y) * sign(p.xz);
+  return -normalize(vec3f(gr.x, 0.0, gr.y));
+}
+// 部材の立体（src/room/gl.ts の shellMember・shellSolid と同じ）
+fn shellMember(p: vec3f, d: vec3f, ds: f32, sp: f32) -> f32 {
+  let side = select(-1.0, 1.0, p.x > 0.0);
+  var best = -1.0;
+  if (d.y > 1e-5) {
+    let tb = (u.uShellQ.x - p.y) / d.y;
+    if (shellS((p + d * tb).xz) <= u.uShellBeam.y) { best = tb; }
+  }
+  for (var k = 0; k < i32(u.uShellHW.w); k++) {
+    let c = u.uShellCol[k];
+    let w = u.uShellColS[k];
+    if (c.x != side) { continue; }
+    for (var j = 0; j < 2; j++) {
+      let th = select(c.z, c.y, j == 0);
+      let n = vec3f(side * sin(th) / u.uShellP.x, 0.0, cos(th) / u.uShellP.y);
+      let dn = dot(n, d);
+      if (abs(dn) < 1e-7) { continue; }
+      let tp = -dot(n, p) / dn;
+      if (tp <= 1e-5 || (best >= 0.0 && tp >= best)) { continue; }
+      let q = p + d * tp;
+      if (q.x * side <= 0.0 || q.z > 0.0 || q.y < 0.0 || q.y > u.uShellQ.x) { continue; }
+      let sq = shellS(q.xz);
+      let si = shellBow(k, q.y);
+      if (sq < si - 1e-3 || sq > si + w.w) { continue; }
+      best = tp;
+    }
+    let A = -w.z * d.y * d.y;
+    let B = ds - d.y * (w.y + 2.0 * w.z * p.y);
+    let C = sp - (w.x + p.y * (w.y + p.y * w.z));
+    if (C >= 0.0) { continue; }
+    var ti: f32;
+    if (abs(A) < 1e-8) { ti = -C / B; } else {
+      let disc = B * B - 4.0 * A * C;
+      if (disc < 0.0) { continue; }
+      let sq = sqrt(disc);
+      let r1 = (-B - sq) / (2.0 * A);
+      let r2 = (-B + sq) / (2.0 * A);
+      ti = select(max(r1, r2), min(r1, r2), min(r1, r2) > 0.0);
+    }
+    if (ti <= 1e-5 || (best >= 0.0 && ti >= best)) { continue; }
+    var q = p + d * ti;
+    ti -= (shellS(q.xz) - shellBow(k, q.y)) / max(ds - d.y * (w.y + 2.0 * w.z * q.y), 1e-4);
+    q = p + d * ti;
+    let th = atan2(-q.z / u.uShellP.y, abs(q.x) / u.uShellP.x);
+    if (ti <= 1e-5 || th < c.y || th > c.z || q.y < 0.0 || q.y > u.uShellQ.x) { continue; }
+    best = ti;
+  }
+  return best;
+}
+fn shellSolid(o: vec3f, d: vec3f, e0: Exit) -> Exit {
+  let p = o + d * e0.t;
+  let which = select(select(2, 1, abs(p.x) <= u.uShellP.w), 0, e0.face >= 1096);
+  var L: f32;
+  var ds = 0.0;
+  var sp = 1.0;
+  if (which == 0) {
+    let c = shellCeil(p.xz);
+    L = max(c.h + u.uShellT.x - p.y, 0.0) / max(d.y - dot(c.g, d.xz), 1e-3);
+  } else {
+    let r = abs(p.xz) / u.uShellP.xy;
+    let n1 = u.uShellP.z - 1.0;
+    ds = dot(vec2f(pow(r.x, n1) / u.uShellP.x, pow(r.y, n1) / u.uShellP.y) * sign(p.xz), d.xz);
+    if (ds <= 1e-4) { return e0; }
+    sp = max(shellS(p.xz), 1.0);
+    L = max(u.uShellT.w - sp, 0.0) / ds;
+  }
+  var e = -1.0;
+  if (which < 2) {
+    // 縁から十分遠ければ確かめない。確かめる所の数は、厚みの中で横に進む長さ 6cm ごとに 1 つ（src/room/gl.ts と同じ）
+    var a = 0.0;
+    let f0 = select(shellWinF(p.xy), shellHoleF(p.xz), which == 0);
+    if (f0 < 0.0) { return e0; }
+    let travel = L * length(select(d.xy, d.xz, which == 0));
+    if (f0 <= 2.0 * travel + 0.01) {
+      let N = clamp(i32(ceil(travel / 0.06)), 1, i32(u.uShellIt.z));
+      for (var k = 1; k <= N; k++) {
+        let tk = L * f32(k) / f32(N);
+        let q = p + d * tk;
+        if (select(shellWinF(q.xy), shellHoleF(q.xz), which == 0) < 0.0) {
+          var b = tk;
+          // カメラの光線だけ縁を詰める
+          for (var j = 0; j < select(0, i32(u.uShellIt.w), gPrecise); j++) {
+            let m = 0.5 * (a + b);
+            let qm = p + d * m;
+            if (select(shellWinF(qm.xy), shellHoleF(qm.xz), which == 0) < 0.0) { b = m; } else { a = m; }
+          }
+          e = max(b, 1e-4);
+          break;
+        }
+        a = tk;
+      }
+    }
+  } else if (shellOpen(e0.face, p)) { e = shellMember(p, d, ds, sp); }
+  if (e > 0.0) { return Exit(e0.t + e, e0.face + 16); }
+  return e0;
+}
+// ---- 部屋の外から見る（src/room/gl.ts の shellInterior・shellSolidF・shellOuterFace と同じ）----
+fn shellInterior(p: vec3f) -> bool {
+  return shellSe(p.xz) < 0.0 && p.z < 0.0 && p.y > u.uRoomMin.y && p.y < shellCeil(p.xz).h;
+}
+struct SolidF { f: f32, k: i32 }
+fn shellSolidF(p: vec3f) -> SolidF {
+  let c = shellCeil(p.xz).h;
+  let s = shellS(p.xz);
+  let A = u.uShellP.x;
+  let uu = abs(p.x);
+  let top = c + u.uShellT.x - p.y;
+  let fz = -p.z;
+  var best = min(min(min((1.0 - s) * A, p.y - c), min(top, -shellHoleF(p.xz))), fz);
+  var k = 0;
+  var f = min(min(min((s - 1.0) * A, (u.uShellT.w - s) * A), min(p.y, top)), min(u.uShellP.w + 0.08 - uu, -shellWinF(p.xy)));
+  if (f > best) { best = f; k = 1; }
+  f = min(min(min((s - 1.0) * A, (u.uShellBeam.y - s) * A), min(p.y - u.uShellQ.x, top)), min(uu - u.uShellP.w, fz));
+  if (f > best) { best = f; k = 3; }
+  let side = select(-1.0, 1.0, p.x > 0.0);
+  let th = atan2(-p.z / u.uShellP.y, uu / u.uShellP.x);
+  let rr = length(p.xz);
+  for (var i = 0; i < i32(u.uShellHW.w); i++) {
+    let cc = u.uShellCol[i];
+    if (cc.x != side) { continue; }
+    let si = shellBow(i, p.y);
+    f = min(min(min((th - cc.y) * rr, (cc.z - th) * rr), min((s - si) * A, (si + u.uShellColS[i].w - s) * A)), min(min(p.y, top), fz));
+    if (f > best) { best = f; k = 2 + 4 * i; }
+  }
+  return SolidF(best, k);
+}
+fn shellOuterFace(q: vec3f, k: i32) -> i32 {
+  let c = shellCeil(q.xz).h;
+  let s = shellS(q.xz);
+  let A = u.uShellP.x;
+  let uu = abs(q.x);
+  let top = c + u.uShellT.x - q.y;
+  let fz = -q.z;
+  let wall = 1088 + select(select(1, 0, q.x > 0.0), 5, uu <= u.uShellP.w);
+  if (k == 0) {
+    let h = -shellHoleF(q.xz);
+    let bot = q.y - c;
+    let m = min(min(min((1.0 - s) * A, bot), min(top, h)), fz);
+    if (m == top) { return 1122; }
+    if (m == fz) { return 1124; }
+    if (m == h) { return 1114; }
+    if (m == bot) { return 1098; }
+    return wall + 32;
+  }
+  if (k == 1) {
+    let w = -shellWinF(q.xy);
+    let inn = (s - 1.0) * A;
+    let m = min(min((u.uShellT.w - s) * A, w), min(top, inn));
+    if (m == top) { return 1122; }
+    if (m == w) { return 1109; }
+    if (m == inn) { return 1093; }
+    return 1125;
+  }
+  if (k == 3) {
+    let bot = q.y - u.uShellQ.x;
+    let m = min(min((u.uShellBeam.y - s) * A, bot), min(top, fz));
+    if (m == top) { return 1122; }
+    if (m == fz) { return 1124; }
+    if (m == bot) { return wall + 16; }
+    return wall + 32;
+  }
+  let i = (k - 2) >> 2u;
+  let outS = shellBow(i, q.y) + u.uShellColS[i].w - s;
+  if (outS * A < 0.01) { return wall + 32; }
+  if (top < 0.01) { return 1122; }
+  return wall + 16;
+}
+fn shellWallFace(p: vec3f) -> i32 { return 1088 + select(select(1, 0, p.x > 0.0), 5, abs(p.x) <= u.uShellP.w); }
+fn shellExit(o: vec3f, d: vec3f, e0: Exit) -> Exit {
+  var e = e0;
+  if (shellSe(o.xz) >= 0.0) { return Exit(1e-5, shellWallFace(o)); }
+  // 奥の壁のいちばん奥は外枠の奥の面に接するので、壁の面の上（わずかに内側）も壁に当たったとする（src/room/gl.ts と同じ）
+  if (shellSe(o.xz + d.xz * e.t) > -1e-4) {
+    let n = u.uShellP.z;
+    let n1 = n - 1.0;
+    var tw = e.t;
+    // 超楕円を囲む楕円から始めて 4 回（src/room/gl.ts と同じ）
+    let ea = u.uShellP.xy * exp2(0.5 - 1.0 / n);
+    let eo = o.xz / ea;
+    let ed = d.xz / ea;
+    let qa = dot(ed, ed);
+    let qb = dot(eo, ed);
+    let qd = qb * qb - qa * (dot(eo, eo) - 1.0);
+    if (qd > 0.0 && qa > 1e-12) { tw = min(tw, (-qb + sqrt(qd)) / qa); }
+    for (var k = 0; k < 4; k++) {
+      let q = o.xz + d.xz * tw;
+      let r = max(abs(q) / u.uShellP.xy, vec2f(1e-6));
+      let rn1 = vec2f(pow(r.x, n1), pow(r.y, n1));
+      let f = dot(rn1, r) - 1.0;
+      let df = n * dot(rn1 / u.uShellP.xy * sign(q), d.xz);
+      if (df <= 1e-9) { break; }
+      tw -= f / df;
+    }
+    e = Exit(tw, shellWallFace(o + d * tw));
+  }
+  let pe = o + d * e.t;
+  let he = pe.y - shellCeil(pe.xz).h;
+  if (he > 0.0) {
+    var a = 0.0;
+    var fa = o.y - shellCeil(o.xz).h;
+    var b = e.t;
+    var fb = he;
+    if (fa >= 0.0) { return Exit(1e-5, 1098); }
+    for (var k = 1; k < 3; k++) {
+      let tk = e.t * f32(k) / 3.0;
+      let pk = o + d * tk;
+      let fk = pk.y - shellCeil(pk.xz).h;
+      if (fk > 0.0) { b = tk; fb = fk; break; }
+      a = tk;
+      fa = fk;
+    }
+    var tc = a - fa * (b - a) / (fb - fa);
+    for (var k = 0; k < 3; k++) {
+      let pm = o + d * tc;
+      let c = shellCeil(pm.xz);
+      let fm = pm.y - c.h;
+      let df = d.y - dot(c.g, d.xz);
+      if (fm > 0.0) { b = tc; } else { a = tc; }
+      let tn = tc - fm / df;
+      tc = select(0.5 * (a + b), tn, abs(df) > 1e-9 && tn >= a && tn <= b);
+    }
+    e = Exit(tc, 1098);
+  }
+  return e;
+}
+// #end
+
 fn exitRoom(o: vec3f, d: vec3f) -> Exit {
   let dd = safeDir(d);
   let bound = mix(u.uRoomMin, u.uRoomMax, step(vec3f(0.0), dd));
@@ -154,11 +619,18 @@ fn exitRoom(o: vec3f, d: vec3f) -> Exit {
   if (t.x <= t.y && t.x <= t.z) { e = Exit(t.x, select(1, 0, dd.x > 0.0)); }
   else if (t.y <= t.z) { e = Exit(t.y, select(3, 2, dd.y > 0.0)); }
   else { e = Exit(t.z, select(5, 4, dd.z > 0.0)); }
+  // #shapes
+  if (u.uFilletCount + u.uFrameOn > 0.5) { e = analyticExit(o, d, e); }
+  // #end
+  // #shell
+  e = shellExit(o, d, e);
+  // #end
   if (u.uPrimCount > 0.5) { return meshExit(o, d, e); }
   return e;
 }
-// 面の向き（部屋の中の物 8〜13 は、向きの番号 0〜5 に）
-fn dirOf(face: i32) -> i32 { return select(face, face - 8, face >= 8); }
+// 面の向き（部屋の中の物 8〜13、向きを面ごとに持つ面 16 + 8i + 向き、式で描く丸み 1024〜 は、いちばん近い向きの番号 0〜5 に）。
+// どの面の番号も、8 で割った余りが向きの番号（src/room/gl.ts と同じ）
+fn dirOf(face: i32) -> i32 { return face & 7; }
 
 // 面の平面（面の外側まで広げたもの）との交点までの距離
 fn planeT(face: i32, o: vec3f, d: vec3f) -> f32 {
@@ -180,8 +652,52 @@ fn faceUV(face0: i32, p: vec3f) -> vec2f {
   return vec2f(q.x, q.y);
 }
 
-fn inwardNormal(face0: i32) -> vec3f {
-  let face = dirOf(face0);
+// 面の点 p での、部屋の内側を向く向き。向きを面ごとに持つ面（16 + i）は、斜めの面なら 2 辺の外積、丸みの面なら丸みの中心から出す（src/room/gl.ts と同じ）
+fn inwardNormal(face: i32, p: vec3f) -> vec3f {
+  // #shell
+  if (face >= 1088) { return shellNormal(face, p); }
+  // #end
+  // #noshapes
+  return axisNormal(dirOf(face));
+  // #end
+  // #shapes
+  if (face < 16) { return axisNormal(dirOf(face)); }
+  if (face >= 1064) {
+    // 開口の内側：角の丸みなら中心へ、まっすぐな縁なら開口の中へ向く
+    let q = vec2f(dot(p, u.uFrameU), dot(p, u.uFrameV));
+    let k = rrCorner(q);
+    var n2: vec2f;
+    if (k.ok) { n2 = normalize(k.c - q); }
+    else {
+      let R = u.uFrameRect;
+      let dist = vec4f(q.x - R.x, R.y - q.x, q.y - R.z, R.w - q.y);
+      let mn = min(min(dist.x, dist.y), min(dist.z, dist.w));
+      if (mn == dist.x) { n2 = vec2f(1.0, 0.0); } else if (mn == dist.y) { n2 = vec2f(-1.0, 0.0); } else if (mn == dist.z) { n2 = vec2f(0.0, 1.0); } else { n2 = vec2f(0.0, -1.0); }
+    }
+    return n2.x * u.uFrameU + n2.y * u.uFrameV;
+  }
+  if (face >= 1056) { return axisNormal(dirOf(face)); }
+  if (face >= 1024) {
+    // 角の丸み：円柱の軸へ向く
+    let j = (face - 1024) >> 3u;
+    var n = u.uFilletC[j] - p;
+    n -= u.uFilletA[j] * dot(n, u.uFilletA[j]);
+    return normalize(n);
+  }
+  let i = (face - 16) >> 3u;
+  let code = i32(u.uPrimInfo[i].y + 0.5) >> 1u;
+  var n = normalize(cross(u.uPrimU[i], u.uPrimV[i]));
+  if (dot(n, axisNormal(code & 7)) < 0.0) { n = -n; }
+  let kind = (code >> 3u) & 7;
+  if (kind < 2) { return n; }
+  var r = p - u.uPrimN[i];
+  if (kind == 2) { r.x = 0.0; } else if (kind == 3) { r.y = 0.0; } else if (kind == 4) { r.z = 0.0; }
+  let c = normalize(r) * select(1.0, -1.0, (code >> 6u) == 1);
+  return select(n, c, dot(c, n) > 0.2);
+  // #end
+}
+
+fn axisNormal(face: i32) -> vec3f {
   if (face == 0) { return vec3f(-1.0, 0.0, 0.0); }
   if (face == 1) { return vec3f(1.0, 0.0, 0.0); }
   if (face == 2) { return vec3f(0.0, -1.0, 0.0); }
@@ -202,12 +718,22 @@ fn inWindow2(face: i32, p: vec3f) -> bool {
 }
 
 // ガラスの壁（src/room/gl.ts と同じ）
-fn isOpen(face: i32) -> bool { return (u32(u.uOpenMask + 0.5) & (1u << u32(face))) != 0u; }
+// R の部分（式で描く角の丸み 1024 + 8j + 向き）を窓にするときも、穴として扱う
+fn isOpen(face: i32) -> bool {
+  if (face < 8) { return (u32(u.uOpenMask + 0.5) & (1u << u32(face))) != 0u; }
+  return face >= 1024 && face < 1056 && (u32(u.uFilletOpen + 0.5) & (1u << u32((face - 1024) >> 3u))) != 0u;
+}
 fn isGlass(face: i32, p: vec3f) -> bool {
-  return (u32(u.uGlassMask + 0.5) & (1u << u32(face))) != 0u && !isOpen(face) && !inWindow1(face, p) && !inWindow2(face, p);
+  // #shell
+  if (face >= 1088) { return (u32(u.uGlassMask + 0.5) & (1u << u32(dirOf(face)))) != 0u && shellOpen(face, p); }
+  // #end
+  return face < 8 && (u32(u.uGlassMask + 0.5) & (1u << u32(face))) != 0u && !isOpen(face) && !inWindow1(face, p) && !inWindow2(face, p);
 }
 
 fn inWindow(face: i32, p: vec3f) -> bool {
+  // #shell
+  if (face >= 1088) { return shellOpen(face, p); }
+  // #end
   return inWindow1(face, p) || inWindow2(face, p) || isOpen(face) || isGlass(face, p);
 }
 fn windowIndex(face: i32, p: vec3f) -> i32 { return select(select(0, 1, inWindow1(face, p)), 2, inWindow2(face, p)); }
@@ -244,9 +770,9 @@ fn glassSunFactor(p: vec3f, l: vec3f, caustic: bool) -> vec3f {
   let e = exitRoom(p, l);
   let q = p + l * e.t;
   if (!isGlass(e.face, q)) { return vec3f(1.0); }
-  let f = e.face;
+  let f = dirOf(e.face); // 曲面の部屋のガラスは、向きの番号の設定を使う
   if (!caustic || u.uGlassWaveA[f].x < 0.5) { return u.uGlassTintF[f]; }
-  let uv = glassUV(e.face, q);
+  let uv = glassUV(f, q);
   let prism = u.uGlassWaveB[f].x;
   let ns = select(1, 7, prism > 0.0);
   var sum = vec3f(0.0);
@@ -294,9 +820,24 @@ fn onScreen(face: i32, p: vec3f) -> bool {
 
 // 面に貼った画像の色（光を返す割合）。貼っていない面は base。画像は部屋の中から見て正しい向き（上が上）になるように貼る。
 // lod < 0 なら、見ている所からの距離と面の傾きで縮小の段（ミップマップ）を決める（照り返しの計算では大きな値を渡して平均の色を使う）
+// 面がどの STEP の部品のものか（−1 = 部品なし・わからない。src/room/gl.ts と同じ）
+fn partOf(face: i32) -> i32 {
+  var t = 0.0;
+  if (face < 4) { t = u.uPartA[face]; }
+  else if (face < 8) { t = select(u.uPartB.y, u.uPartB.x, face == 4); }
+  else if (face < 16) { t = u.uPartB.z; }
+  else if (face >= 1088) { t = 0.0; }
+  else if (face >= 1056) { t = u.uPartB.w; }
+  else if (face >= 1024) { t = u.uPartF[(face - 1024) >> 3u]; }
+  else { let z = u.uPrimInfo[(face - 16) >> 3u].z; t = select(0.0, -z, z < -0.5); }
+  return i32(t + 0.5) - 1;
+}
 fn texAlbedo(face: i32, p: vec3f, base: vec3f, lod0: f32) -> vec3f {
   if (u.uTexOn < 0.5) { return base; }
-  let g = select(face, 6, face >= 8);
+  var g = select(select(face, 6, face >= 8), dirOf(face), face >= 1088); // 曲面の部屋の壁・天井は、向きの面の画像
+  // STEP の部品ごとの画像があれば、そちらを使う
+  let pt = partOf(face);
+  if (pt >= 0 && u.uTexA[${TEX_SURFACES.length} + pt].x >= 0.0) { g = ${TEX_SURFACES.length} + pt; }
   let a = u.uTexA[g];
   if (a.x < 0.0) { return base; }
   let d = dirOf(face);
@@ -307,12 +848,18 @@ fn texAlbedo(face: i32, p: vec3f, base: vec3f, lod0: f32) -> vec3f {
   else if (d == 3) { uv = vec2f(p.x, p.z); }
   else if (d == 4) { uv = vec2f(-p.x, -p.y); }
   else { uv = vec2f(p.x, -p.y); }
+  // 角の丸み（R）は、曲がりに沿って貼る（横は軸の向きの位置、縦は円弧の長さ）
+  if (face >= 1024 && face < 1056) {
+    let j = (face - 1024) >> 3u;
+    let r = p - u.uFilletC[j];
+    uv = vec2f(dot(p, u.uFilletA[j]), u.uFilletR[j].x * atan2(dot(r, u.uFilletD[j]), dot(r, u.uFilletB[j])));
+  }
   uv *= a.yz;
   var lod = lod0;
   if (lod < 0.0) {
     let v = p - u.uCamPos;
     let dist = max(length(v), 1e-4);
-    let c = max(abs(dot(v / dist, inwardNormal(face))), 0.15);
+    let c = max(abs(dot(v / dist, inwardNormal(face, p))), 0.15);
     lod = log2(max(dist * u.uPixAngle / c * max(a.y, a.z) * ${TEX_SIZE}.0, 1e-6));
   }
   lod = clamp(lod, 0.0, ${TEX_LEVELS - 1}.0);
@@ -328,6 +875,10 @@ fn albedo(face: i32, p: vec3f) -> vec3f { return albedoLod(face, p, -1.0); }
 
 // 画面に出す段階（見える空）だけ true。「選んだ色のまま」のときは、見える空だけ uViewSky*（部屋を照らす空の光は uSky* のまま）
 var<private> gView: bool = false;
+// カメラの光線を追っている間だけ true（部材の縁を細かく求める）
+var<private> gPrecise: bool = false;
+// カメラの光線が、部屋の外から部材の外側の面に当たったとき true（src/room/gl.ts と同じ）
+var<private> gExterior: bool = false;
 fn skyRadiance(d: vec3f) -> vec3f {
   let t = sqrt(max(d.y, 0.0));
   if (gView) { return mix(u.uViewSkyBottom, u.uViewSkyTop, t); }
@@ -361,10 +912,36 @@ fn cloudDensity(xz: vec2f, octaves: i32) -> f32 {
   return smoothstep(th - 0.12, th + 0.12, d);
 }
 // 日差しが雲を通り抜ける割合
-fn cloudTrans(p: vec3f) -> f32 {
+// ---- I：光のカーテン（src/room/gl.ts と同じ）----
+// 光の出どころを真上の別の光にしたときは、筋は真下へ降り、すき間を伸ばす向きはパネルの「カーテンの向き」。日差し（太陽・月）は I の影響を受けない
+fn curtAbove() -> bool { return u.uCurtSrc.x > 0.5; }
+fn curtL() -> vec3f { return select(u.uSunDir, vec3f(0.0, 1.0, 0.0), curtAbove()); }
+fn curtAz() -> vec2f { return select(normalize(u.uSunDir.xz + vec2f(1e-5, 0.0)), u.uCurtSrc.zw, curtAbove()); }
+fn curtainPlane(p: vec3f) -> vec2f {
+  let L = curtL();
+  let az = curtAz();
+  let q = p.xz + L.xz * ((u.uRoomMax.y + 20.0 - p.y) / max(L.y, 0.02));
+  return q - vec2f(-az.y, az.x) * (1.5 * u.uCurtLook.w * u.uCurtShape.x * u.uCurtShape.y);
+}
+fn curtainMask(p: vec3f) -> f32 {
+  if (u.uCurtOn < 0.5 || (!curtAbove() && u.uSunDir.y <= 0.02)) { return 1.0; }
+  if (p.x < u.uRoomMin.x - 0.1 || p.x > u.uRoomMax.x + 0.1 || p.z < u.uRoomMin.z - 0.1 || p.z > u.uRoomMax.z + 0.1 || p.y > u.uRoomMax.y + 0.1 || p.y < u.uRoomMin.y - 3.0) { return 1.0; }
+  let q = curtainPlane(p);
+  let az = curtAz();
+  let uv = vec2f(dot(q, vec2f(-az.y, az.x)) / u.uCurtShape.y, dot(q, az)) / u.uCurtShape.x;
+  let t = u.uCurtLook.w;
+  let n = snoise(vec3f(uv, t));
+  return mix(u.uCurtLook.z, 1.0, smoothstep(u.uCurtShape.z - u.uCurtShape.w, u.uCurtShape.z + u.uCurtShape.w, n));
+}
+// 点 p に届く日差しの、雲を通り抜ける割合（I の光のカーテンを除く）
+fn cloudOnly(p: vec3f) -> f32 {
   if (u.uCloudOn < 0.5 || u.uCloudShadow < 0.5 || u.uSunDir.y <= 0.0) { return 1.0; }
   let t = (u.uCloudY - p.y) / max(u.uSunDir.y, 0.02);
   return 1.0 - u.uCloudOpacity * cloudDensity(p.xz + u.uSunDir.xz * t, 3);
+}
+// 点 p（面の上）に届く日差しの、雲と I の光のカーテンを通り抜ける割合。H 主体で融合するときは、面にカーテンの影を出さない
+fn cloudTrans(p: vec3f) -> f32 {
+  return select(curtainMask(p), 1.0, u.uCurtFuse > 1.5 || curtAbove()) * cloudOnly(p);
 }
 // 海・水盤に映るきらめきに掛ける、雲の通り抜け（uGlintCloud で弱め方を変える。0 で雲があっても弱めない）
 fn glintTrans(p: vec3f) -> f32 { return mix(1.0, cloudTrans(p), u.uGlintCloud); }
@@ -473,6 +1050,92 @@ fn moonDisk(o: vec3f, d: vec3f) -> vec3f {
   return u.uMoonDiskL * (edge * mix(0.002, tex, lit) * cloudTrans(o));
 }
 
+// 星空（夜）。src/room/gl.ts の starField と同じ
+@group(0) @binding(16) var skyTex: texture_2d<f32>;
+const SKY_N = 128;
+const SKY_WI = 2048;
+const SKY_W = 2048.0;
+const SKY_MAP_H = 1024.0;
+fn starMix(v: u32) -> u32 {
+  let s = v * 747796405u + 2891336453u;
+  let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return (w >> 22u) ^ w;
+}
+fn starColor(bv: f32) -> vec3f {
+  if (bv < 0.6) { return mix(vec3f(0.72, 0.82, 1.0), vec3f(1.0, 0.97, 0.92), clamp((bv + 0.3) / 0.9, 0.0, 1.0)); }
+  return mix(vec3f(1.0, 0.97, 0.92), vec3f(1.0, 0.72, 0.48), clamp((bv - 0.6) / 1.0, 0.0, 1.0));
+}
+fn catalogStar(c: vec2i, face: i32, g: vec2f, ang: f32, sz: f32) -> vec3f {
+  if (any(c < vec2i(0)) || any(c >= vec2i(SKY_N))) { return vec3f(0.0); }
+  let i = (face * SKY_N + c.y) * SKY_N + c.x;
+  let t = textureLoad(skyTex, vec2i(i % SKY_WI, i32(SKY_MAP_H) + i / SKY_WI), 0);
+  if (t.z <= 0.0) { return vec3f(0.0); }
+  let q = (g - vec2f(c) - 0.5 - t.xy) * ang;
+  let spot = exp(-dot(q, q) / (sz * sz));
+  let r = f32(starMix(u32(i)) & 65535u) / 65535.0;
+  let tw = max(0.0, 1.0 + u.uStars.z * sin(u.uStars.w * (5.0 + 9.0 * r) + 40.0 * r));
+  return starColor(t.w) * (t.z * spot * tw);
+}
+fn starField(o: vec3f, d: vec3f) -> vec3f {
+  if (u.uStars.x <= 0.0 || d.y <= 0.0) { return vec3f(0.0); }
+  let e = vec3f(dot(d, u.uStarX), dot(d, u.uStarY), dot(d, u.uStarZ));
+  let a = abs(e);
+  var uv: vec2f;
+  var face: u32;
+  if (a.x >= a.y && a.x >= a.z) { uv = e.yz / a.x; face = select(1u, 0u, e.x > 0.0); }
+  else if (a.y >= a.z) { uv = e.xz / a.y; face = select(3u, 2u, e.y > 0.0); }
+  else { uv = e.xy / a.z; face = select(5u, 4u, e.z > 0.0); }
+  let sz = max(u.uPixAngle, 2e-4) * 0.75;
+  let tw = 1.5 - d.y;
+  var sum = vec3f(0.0);
+  if (u.uStarC.w > 0.0) {
+    let N = u.uStars.y;
+    let g = (uv * 0.5 + 0.5) * N;
+    let c = min(floor(g), vec2f(N - 1.0));
+    let h = starMix(u32(c.x) + 4096u * (u32(c.y) + 4096u * face));
+    let h2 = starMix(h);
+    let h3 = starMix(h2);
+    let sp = 0.2 + 0.6 * vec2f(f32(h & 65535u), f32(h >> 16u)) / 65535.0;
+    let r1 = f32(h2 & 65535u) / 65535.0;
+    let r2 = f32(h2 >> 16u) / 65535.0;
+    let r3 = f32(h3 & 65535u) / 65535.0;
+    let ang = 2.0 / (N * (1.0 + dot(uv, uv)));
+    let q = (g - c - sp) * ang;
+    let spot = exp(-dot(q, q) / (sz * sz));
+    var b = pow(r1, 16.0);
+    b *= max(0.0, 1.0 + u.uStars.z * tw * sin(u.uStars.w * (5.0 + 9.0 * r2) + 40.0 * r3));
+    let col = mix(vec3f(1.0, 0.82, 0.66), vec3f(0.78, 0.87, 1.0), r2);
+    sum += col * (u.uStarC.w * b * spot);
+  }
+  if (u.uStarC.x > 0.0) {
+    let N = f32(SKY_N);
+    let g = (uv * 0.5 + 0.5) * N;
+    let c = vec2i(min(floor(g), vec2f(N - 1.0)));
+    let s = select(vec2i(1), vec2i(-1), g - vec2f(c) < vec2f(0.5));
+    let ang = 2.0 / (N * (1.0 + dot(uv, uv)));
+    let f = i32(face);
+    let st = catalogStar(c, f, g, ang, sz) + catalogStar(c + vec2i(s.x, 0), f, g, ang, sz)
+      + catalogStar(c + vec2i(0, s.y), f, g, ang, sz) + catalogStar(c + s, f, g, ang, sz);
+    sum += st * mix(1.0, tw, 0.5);
+    if (u.uStarC.y > 0.0 || u.uStarC.z > 0.0) {
+      let ra = atan2(e.y, e.x) * (0.5 / PI);
+      let dec = asin(clamp(e.z, -1.0, 1.0)) / PI + 0.5;
+      // 標本の取り方（sampler）はこの部分を使うどの段階にもあるとは限らないので、4 画素を読んでまぜる
+      let t = vec2f(clamp(fract(ra) * SKY_W, 0.5, SKY_W - 0.5), clamp(dec * SKY_MAP_H, 0.5, SKY_MAP_H - 0.5)) - 0.5;
+      let i0 = vec2i(floor(t));
+      let i1 = min(i0 + 1, vec2i(i32(SKY_W) - 1, i32(SKY_MAP_H) - 1));
+      let w = t - floor(t);
+      let m = mix(mix(textureLoad(skyTex, i0, 0).xy, textureLoad(skyTex, vec2i(i1.x, i0.y), 0).xy, w.x),
+        mix(textureLoad(skyTex, vec2i(i0.x, i1.y), 0).xy, textureLoad(skyTex, i1, 0).xy, w.x), w.y);
+      let line = 1.0 - smoothstep(0.6, 1.4, m.y * (PI / 180.0) / max(u.uPixAngle, 2e-4));
+      sum += vec3f(0.45, 0.62, 1.0) * (u.uStarC.y * 0.05 * line) + vec3f(0.86, 0.88, 1.0) * (u.uStarC.z * 0.06 * m.x);
+    }
+  }
+  return u.uStarL * sum * (smoothstep(0.0, 0.25, d.y) * cloudTrans(o));
+}
+// 窓から見える夜空の光：月の円盤と星
+fn nightLights(o: vec3f, d: vec3f) -> vec3f { return moonDisk(o, d) + starField(o, d); }
+
 // 窓の外の海：点 o から向き d（下向き）で見た水面の明るさ
 @group(0) @binding(11) var ocean0: texture_2d<f32>;
 @group(0) @binding(12) var ocean1: texture_2d<f32>;
@@ -576,18 +1239,91 @@ fn sunDirAt(r: vec2f) -> vec3f {
 }
 
 // その向きへの光線が窓を通って外へ出られるか（出られなければ壁の影）
+// exitRoom に、曲面の部屋の部材の立体を足したもの。src/room/gl.ts と同じく、カメラから見える面（primaryHit）と日差しが届くか（seesOutside）だけで使う
+fn exitRoomSolid(o: vec3f, d: vec3f) -> Exit {
+  var e = exitRoom(o, d);
+  // #shell
+  if (e.face >= 1088 && e.face < 1104) { e = shellSolid(o, d, e); }
+  // #end
+  return e;
+}
 fn seesOutside(p: vec3f, l: vec3f) -> bool {
-  let e = exitRoom(p, l);
+  // #shell
+  if (gExterior) { return true; }
+  // #end
+  let e = exitRoomSolid(p, l);
   return inWindow(e.face, p + l * e.t);
 }
+// I を真上の別の光にしたとき：点 p に真上から光が届くか（すり抜けるなら天井・壁があっても届く。窓・ガラスを通る所だけなら、真上に外が見えるか）
+fn curtReach(p: vec3f) -> bool { return u.uCurtSrc.y > 0.5 || seesOutside(p, vec3f(0.0, 1.0, 0.0)); }
+// I を真上の別の光にしたとき、面の点 p（向き n）が受ける光（src/room/gl.ts と同じ）
+fn curtainLightBase(p: vec3f, n: vec3f) -> vec3f {
+  if (u.uCurtOn < 0.5 || !curtAbove() || n.y <= 0.0) { return vec3f(0.0); }
+  let m = select(curtainMask(p), 1.0, u.uCurtFuse > 1.5);
+  if (m <= 0.002 || !curtReach(p)) { return vec3f(0.0); }
+  return u.uCurtE * (m * n.y);
+}
+
 
 // 画面の画素（px、WebGL と同じく左下が原点）を通るカメラの光線が、部屋のどこに当たるか
 struct Primary { ok: bool, face: i32, p: vec3f, dir: vec3f }
+// #shell
+// 曲面の部屋のカメラの光線（src/room/gl.ts の shellPrimary と同じ）
+fn shellPrimary(o0: vec3f, d: vec3f) -> Primary {
+  gExterior = false;
+  var o = o0;
+  if (!shellInterior(o)) {
+    let dd = safeDir(d);
+    let t0 = (min(u.uShellBoxLo.xyz, u.uRoomMin) - o) / dd;
+    let t1 = (max(u.uShellBoxHi.xyz, u.uRoomMax) - o) / dd;
+    let tn = min(t0, t1);
+    let tf = max(t0, t1);
+    var t = max(max(max(tn.x, tn.y), tn.z), 0.0);
+    let tFar = min(min(tf.x, tf.y), tf.z);
+    // 手前から見るときは手前の面まで一気に進む（src/room/gl.ts と同じ）
+    if (o.z > 0.0) {
+      if (d.z >= 0.0) { return Primary(false, 0, vec3f(0.0), d); }
+      t = max(t, -o.z / d.z + 1e-4);
+    }
+    if (t > tFar) { return Primary(false, 0, vec3f(0.0), d); }
+    // 部屋の箱に入る所で一度止まる（src/room/gl.ts と同じ）
+    let r0 = (u.uRoomMin - o) / dd;
+    let r1 = (u.uRoomMax - o) / dd;
+    let rn = min(r0, r1);
+    let rf = max(r0, r1);
+    var tIn = max(max(rn.x, rn.y), rn.z);
+    let tOut = min(min(rf.x, rf.y), rf.z);
+    if (tIn > tOut || tOut < t) { tIn = -1.0; }
+    var entered = false;
+    for (var i = 0; i < i32(u.uShellBoxHi.w); i++) {
+      let q = o + d * t;
+      if (shellInterior(q)) { o = q; entered = true; break; }
+      let sf = shellSolidF(q);
+      if (sf.f > -2e-3) {
+        let face = shellOuterFace(q, sf.k);
+        gExterior = face >= 1120;
+        return Primary(true, face, q, d);
+      }
+      let tn = t + max(-sf.f * 0.6, 0.004);
+      t = select(tn, tIn + 1e-4, t < tIn && tn > tIn);
+      if (t > tFar) { return Primary(false, 0, vec3f(0.0), d); }
+    }
+    if (!entered) { return Primary(false, 0, vec3f(0.0), d); }
+  }
+  gPrecise = true;
+  let e = exitRoomSolid(o, d);
+  gPrecise = false;
+  return Primary(true, e.face, o + d * e.t, d);
+}
+// #end
 fn primaryHit(px: vec2f) -> Primary {
   let ndc = px / u.uRes * 2.0 - 1.0;
   let v = u.uProjInv * vec4f(ndc, 1.0, 1.0);
   let d = normalize((u.uCamWorld * vec4f(v.xyz / v.w, 0.0)).xyz);
   var o = u.uCamPos;
+  // #shell
+  return shellPrimary(o, d);
+  // #end
   let inside = all(o > u.uRoomMin) && all(o < u.uRoomMax);
   if (!inside) {
     let dd = safeDir(d);
@@ -600,7 +1336,7 @@ fn primaryHit(px: vec2f) -> Primary {
     if (tNear > tFar || tFar < 0.0) { return Primary(false, 0, vec3f(0.0), d); }
     o += d * (tNear + 1e-3);
   }
-  let e = exitRoom(o, d);
+  let e = exitRoomSolid(o, d);
   return Primary(true, e.face, o + d * e.t, d);
 }
 
@@ -704,8 +1440,8 @@ fn blurTap(face: i32, uv: vec2f) -> f32 {
     + causTex(face, uv + vec2f(o.x, -o.y)) + causTex(face, uv + vec2f(-o.x, o.y))) / 6.0;
 }
 fn causticAt(face: i32, p: vec3f) -> f32 {
-  if (u.uCausOn < 0.5 || face == 3 || face >= 8) { return 0.0; }
-  return blurTap(face, faceUV(face, p));
+  if (u.uCausOn < 0.5 || face == 3 || (face >= 8 && face < 1088) || face >= 1120) { return 0.0; }
+  return blurTap(dirOf(face), faceUV(face, p)); // 曲面の部屋の壁・天井は、向きの面の画像
 }
 // 水盤の底に屈折して届く日差し
 fn causticBottom(p: vec3f) -> f32 {
@@ -795,8 +1531,10 @@ struct VOut {
     tuv = faceUV(3, x);
   } else {
     let e = exitRoom(o, L);
-    if (e.face != dest) { w = 0.0; }
-    let t = clamp(planeT(dest, o, L), 0.0, 1e3);
+    // 曲面の部屋の壁・天井（1088〜）は、向きの番号の面の画像に、当たった所を面に写して描く
+    let shell = e.face >= 1088 && dirOf(e.face) == dest;
+    if (e.face != dest && !shell) { w = 0.0; }
+    let t = select(clamp(planeT(dest, o, L), 0.0, 1e3), e.t, shell);
     x = o + L * t;
     tuv = faceUV(dest, x);
   }
@@ -852,6 +1590,10 @@ fn windowPdf(k: i32, w: vec3f, d2: f32) -> f32 {
   return windowSel() * d2 / (max(dot(windowOutwardK(k), w), 1e-6) * area);
 }
 fn skyNee(p: vec3f, n: vec3f) -> vec3f {
+  // #shell
+  // 曲面の部屋：窓の点は選ばない（src/room/gl.ts と同じ）
+  return vec3f(0.0);
+  // #end
   var k = 1;
   if (u.uWin2On > 0.5 && rnd() < 0.5) { k = 2; }
   let r1 = rnd();
@@ -877,13 +1619,14 @@ fn skyBsdf(n: vec3f, d: vec3f, t: f32, k: i32) -> vec3f {
 }
 
 fn sunIrradiance(p: vec3f, n: vec3f) -> vec3f {
-  if (u.uSunE.x + u.uSunE.y + u.uSunE.z <= 0.0) { return vec3f(0.0); }
+  let cl = curtainLightBase(p, n); // I を真上の別の光にしたときの光（照り返しにも入れる。きらめきの網目は省く）
+  if (u.uSunE.x + u.uSunE.y + u.uSunE.z <= 0.0) { return cl; }
   let r1 = rnd();
   let r2 = rnd();
   let l = sunDirAt(vec2f(r1, r2));
   let c = dot(n, l);
-  if (c > 0.0 && seesOutside(p, l)) { return u.uSunE * glassSunFactor(p, l, false) * (c * cloudTrans(p)); }
-  return vec3f(0.0);
+  if (c > 0.0 && seesOutside(p, l)) { return cl + u.uSunE * glassSunFactor(p, l, false) * (c * cloudTrans(p)); }
+  return cl;
 }
 
 fn indirect(p0: vec3f, n0: vec3f) -> vec3f {
@@ -900,7 +1643,7 @@ fn indirect(p0: vec3f, n0: vec3f) -> vec3f {
     if (inWindow(f, q)) { acc += thr * skyBsdf(n, d, e.t, windowIndex(f, q)); break; } // 窓から外へ出た：空の光の 2 つ目の見本
     if (b >= i32(u.uBounces)) { break; }
     acc += thr * screenLight(f, q, 5.0); // スクリーンに映した映像の光が、部屋をほんのり照らす
-    let n2 = inwardNormal(f);
+    let n2 = inwardNormal(f, q);
     var a: vec3f;
     var em: vec3f;
     q += n2 * EPS;
@@ -932,7 +1675,7 @@ ${FULLSCREEN_VS}
     let r2 = rnd();
     let h = primaryHit(fc - 0.5 + vec2f(r1, r2));
     if (!h.ok || inWindow(h.face, h.p)) { continue; } // 窓の外と部屋の外は画面に出す段階で描く
-    let n = inwardNormal(h.face);
+    let n = inwardNormal(h.face, h.p);
     sum += indirect(h.p + n * EPS, n);
   }
   var col = sum / f32(spp);
@@ -960,6 +1703,15 @@ fn accumAt(q: vec2f) -> vec3f {
 @group(1) @binding(0) var objTex: texture_2d<f32>;
 @group(1) @binding(1) var objAlb: texture_2d<f32>;
 @group(1) @binding(2) var objShadowTex: texture_2d<f32>;
+// I：光のカーテンの筋（小さい画像で求めたもの。curtainShader）
+@group(1) @binding(3) var curtTex: texture_2d<f32>;
+@group(1) @binding(4) var curtS: sampler;
+// 筋の画像を、まわりの画素と混ぜて読む（src/room/gl.ts と同じ。uv は上が原点）
+fn curtainBlur(uv: vec2f) -> vec3f {
+  let t = 1.0 / vec2f(textureDimensions(curtTex));
+  return 0.25 * (textureSampleLevel(curtTex, curtS, uv + t * vec2f(-0.75, -0.75), 0.0).rgb + textureSampleLevel(curtTex, curtS, uv + t * vec2f(0.75, -0.75), 0.0).rgb
+    + textureSampleLevel(curtTex, curtS, uv + t * vec2f(-0.75, 0.75), 0.0).rgb + textureSampleLevel(curtTex, curtS, uv + t * vec2f(0.75, 0.75), 0.0).rgb);
+}
 struct ObjHit { ok: bool, under: bool, dist: f32, direct: vec3f, alb: vec3f }
 // WebGL と同じ向きの画素の位置（左下が原点）で読む
 fn objLoad(q: vec2f) -> ObjHit {
@@ -1276,7 +2028,9 @@ fn shimSat(c: vec3f) -> vec3f {
 }
 fn shimmer(p: vec3f, n: vec3f) -> vec3f {
   var q: vec2f;
-  if (u.uShimSurface > 0.5) {
+  if (u.uCurtFuse > 0.5 && (u.uSunDir.y > 0.02 || curtAbove())) {
+    q = curtainPlane(p);
+  } else if (u.uShimSurface > 0.5) {
     q = select(select(p.xy, p.zy, abs(n.x) > 0.5), p.xz, abs(n.y) > 0.5);
   } else {
     let ws = windowSd(p);
@@ -1304,6 +2058,48 @@ fn shimmer(p: vec3f, n: vec3f) -> vec3f {
   film /= max(dot(film, vec3f(1.0 / 3.0)), 1e-3);
   let m = (u.uShimLook.x * u.uShimBaseCol + u.uShimLook.y * l * u.uShimLineCol) * mix(vec3f(1.0), film, u.uShimLook.w * exp(-e / (4.0 * w)));
   return mix(vec3f(1.0), m, u.uShimOn);
+}
+
+// I を真上の別の光にしたとき、画面に見える面が受ける光。H と融合するときは、落ちた所にきらめきの網目を掛ける
+fn curtainLight(p: vec3f, n: vec3f) -> vec3f {
+  let k = curtainLightBase(p, n);
+  if (u.uCurtFuse > 0.5 && k.x + k.y + k.z > 0.0) { return k * shimmer(p, n); }
+  return k;
+}
+// I を真上の別の光にしたとき、水盤の底 b に届く光（水の吸収は呼ぶ側で掛ける）
+fn curtainBottom(b: vec3f) -> vec3f {
+  if (u.uCurtOn < 0.5 || !curtAbove()) { return vec3f(0.0); }
+  return curtainLight(vec3f(b.x, EPS, b.z), vec3f(0.0, 1.0, 0.0)) * ((1.0 - fresnelWater(1.0)) * objShade(b));
+}
+
+// I：視線で空気が散らして目に届く日差し（光のカーテンの筋。src/room/gl.ts と同じ）
+fn curtainAir(o: vec3f, d: vec3f, tmax: f32, px: vec2f) -> vec3f {
+  if (u.uCurtOn < 0.5 || u.uCurtLook.x <= 0.0 || (!curtAbove() && u.uSunDir.y <= 0.02)) { return vec3f(0.0); }
+  let above = curtAbove();
+  let L = curtL();
+  let dd = safeDir(d);
+  let a = (u.uRoomMin - o) / dd;
+  let b = (u.uRoomMax - o) / dd;
+  let t0 = max(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), 0.0);
+  let t1 = min(min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)), tmax);
+  if (t1 <= t0) { return vec3f(0.0); }
+  let dt = (t1 - t0) / 16.0;
+  let j = fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715))));
+  var sum = 0.0;
+  var col = vec3f(0.0);
+  for (var i = 0; i < 16; i++) {
+    let x = o + d * (t0 + (f32(i) + j) * dt);
+    let m = curtainMask(x) * select(cloudOnly(x), 1.0, above);
+    var reach = false;
+    if (m > 0.002) { reach = select(seesOutside(x, u.uSunDir), curtReach(x), above); }
+    if (reach) {
+      if (u.uCurtFuse > 0.5) { col += m * shimmer(x, vec3f(0.0, 1.0, 0.0)); } else { sum += m; }
+    }
+  }
+  let g = u.uCurtLook.y;
+  let c = dot(d, L);
+  let phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));
+  return select(u.uSunE, u.uCurtE, above) * (0.1 * u.uCurtLook.x * 4.0 * PI * phase * dt) * (col + vec3f(sum));
 }
 // G：虹のしみ（src/room/gl.ts と同じ）
 fn blobLight(p: vec3f, n: vec3f) -> vec3f {
@@ -1427,7 +2223,7 @@ fn smoothedIndirect(px: vec2f, face: i32, pc: vec3f) -> vec3f {
 
 // 水面に映った部屋の面の明るさ（照り返しの成分は、その点が画面に映っていればその画素の値を使う）
 fn surfaceRadiance(f: i32, q: vec3f, fallback: vec3f) -> vec3f {
-  let n = inwardNormal(f);
+  let n = inwardNormal(f, q);
   let a = albedo(f, q);
   var ind = fallback;
   let c = u.uViewProj * vec4f(q, 1.0);
@@ -1435,7 +2231,7 @@ fn surfaceRadiance(f: i32, q: vec3f, fallback: vec3f) -> vec3f {
     let uv = c.xy / c.w * 0.5 + 0.5;
     if (all(uv > vec2f(0.0)) && all(uv < vec2f(1.0))) { ind = accumAt(uv * u.uRes); }
   }
-  return a * ind + a / PI * (sunLight(q + n * EPS, n) + u.uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
+  return a * ind + a / PI * (sunLight(q + n * EPS, n) + curtainLight(q + n * EPS, n) + u.uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
 }
 
 // 水盤の底に届く日差し。C（プリズムの板）のときは、板で曲がった日差し（水面の揺らぎは省く）
@@ -1528,7 +2324,7 @@ fn poolRadiance(p: vec3f, d: vec3f, ind: vec3f) -> vec3f {
       inner = smoothstep(0.0, -0.15, pd);
     }
   }
-  var lb = texAlbedo(3, b, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
+  var lb = texAlbedo(3, b, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + curtainBottom(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
   // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
   let pw = poolPitWall(p, rd);
   if (pw.w < tb) {
@@ -1589,33 +2385,34 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
   var ind2 = ind;
   var col = vec3f(0.0);
   if (isGlass(f, p)) {
-    let gw = glassWaves(f, glassUV(f, p));
-    let slope = gw.g.x * glassTu(f) + gw.g.y * glassTv(f);
-    let gn = normalize(inwardNormal(f) - slope);
+    let gf = dirOf(f); // ガラスの設定は向きの番号ごと（曲面の部屋の開口も）
+    let gw = glassWaves(gf, glassUV(gf, p));
+    let slope = gw.g.x * glassTu(gf) + gw.g.y * glassTv(gf);
+    let gn = normalize(inwardNormal(f, p) - slope);
     let c = clamp(dot(-d, gn), 0.0, 1.0);
     w = glassFresnel(c);
     var lt = outsideRadiance(p, normalize(d + 0.5 * slope));
-    if (u.uGlassWaveB[f].x > 0.0 && u.uGlassWaveA[f].x > 0.5) {
-      let dd = 0.012 * u.uGlassWaveB[f].x * 0.5;
+    if (u.uGlassWaveB[gf].x > 0.0 && u.uGlassWaveA[gf].x > 0.5) {
+      let dd = 0.012 * u.uGlassWaveB[gf].x * 0.5;
       lt = vec3f(outsideRadiance(p, normalize(d + (0.5 - dd) * slope)).r, lt.g, outsideRadiance(p, normalize(d + (0.5 + dd) * slope)).b);
     }
-    col += (1.0 - w) * (lt + moonDisk(p, normalize(d + 0.5 * slope))) * glassTint(f, c);
+    col += (1.0 - w) * (lt + nightLights(p, normalize(d + 0.5 * slope))) * glassTint(gf, c);
     let o2 = p + gn * EPS;
     d = reflect(d, gn);
     let e2 = exitRoom(o2, d);
     f = e2.face;
     p = o2 + d * e2.t;
     col += w * spotLamp(o2, d, e2.t);
-    if (inWindow(f, p)) { return col + w * (outsideRadiance(p, d) + moonDisk(p, d) + u.uSunE * (sunLobe(d) * cloudTrans(p))); }
+    if (inWindow(f, p)) { return col + w * (outsideRadiance(p, d) + nightLights(p, d) + u.uSunE * (sunLobe(d) * cloudTrans(p))); }
     let cc = u.uViewProj * vec4f(p, 1.0);
     let uv = cc.xy / max(cc.w, 1e-6) * 0.5 + 0.5;
     if (cc.w > 0.0 && all(uv > vec2f(0.0)) && all(uv < vec2f(1.0))) { ind2 = accumAt(uv * u.uRes); }
   }
-  if (inWindow(f, p)) { return col + outsideRadiance(p, d) + moonDisk(p, d); }
+  if (inWindow(f, p)) { return col + outsideRadiance(p, d) + nightLights(p, d); }
   if (u.uPoolOn > 0.5 && f == 3) { return col + w * poolRadiance(p, d, ind2); }
-  let n = inwardNormal(f);
+  let n = inwardNormal(f, p);
   let a = albedo(f, p);
-  return col + w * (a * ind2 + a / PI * (sunLight(p + n * EPS, n) + u.uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
+  return col + w * (a * ind2 + a / PI * (sunLight(p + n * EPS, n) + curtainLight(p + n * EPS, n) + u.uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
 }
 
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
@@ -1641,10 +2438,24 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
     if (!isBad(c)) { col += c; good += 1.0; }
   }
   col *= 4.0 / max(good, 1.0);
+  // I：光のカーテンの筋（小さい画像をなめらかに引き伸ばす。画像は上が原点）
+  if (u.uCurtOn > 0.5 && u.uCurtLook.x > 0.0) { col += curtainBlur(vec2f(px.x / u.uRes.x, 1.0 - px.y / u.uRes.y)); }
   col = max(col, vec3f(0.0)) * (0.25 * u.uExposure); // プリズムで白を減らした所が負にならないように
   col = toSrgb(aces(col));
   let nz = fract(sin(dot(px, vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
   return vec4f(col + nz / 255.0, 1.0);
+}
+`;
+
+// I：光のカーテンの筋だけを、画面の縦横 1/uCurtDiv の小さい画像で求める（src/room/gl.ts の curtainFrag と同じ）。
+// 画面に出す段階の関数をそのまま使い、fs だけを差し替える（魚・植物の画像など group(1) は使わない）
+const curtainShader = displayShader.slice(0, displayShader.indexOf('@fragment fn fs(')) + /* wgsl */ `
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  // 小さい画像の画素の真ん中に当たる、画面の画素の位置（WebGL と同じく左下が原点）
+  let px = vec2f(pos.x, ceil(u.uRes.y / u.uCurtDiv) - pos.y) * u.uCurtDiv;
+  gView = true;
+  let h = primaryHit(px);
+  return vec4f(curtainAir(u.uCamPos, h.dir, select(1e3, distance(u.uCamPos, h.p), h.ok), pos.xy), 1.0);
 }
 `;
 
@@ -1813,6 +2624,9 @@ export class GpuRoomRenderer implements RoomRenderer {
   private readonly mainLayout: GPUBindGroupLayout;
   private readonly tracePipeline: GPURenderPipeline;
   private readonly displayPipeline: GPURenderPipeline;
+  /** I：光のカーテンの筋を、画面の縦横 1/CURTAIN_DIV の画像で求める段 */
+  private readonly curtainPipeline: GPURenderPipeline;
+  private curtainT: GPUTexture | null = null;
   private readonly causticPipeline: GPURenderPipeline;
   private readonly causticBinds: [GPUBindGroup, GPUBindGroup];
   private readonly causticTex = new Map<number, GPUTexture>();
@@ -1832,6 +2646,8 @@ export class GpuRoomRenderer implements RoomRenderer {
   private screenScene: { id: string; inst: ReturnType<RoomScreenImage['def']['create']>; pipeline: FullscreenPipeline } | null = null;
   /** 面に貼る画像の束と、送った画像の組 */
   private texArr: GPUTexture;
+  /** 星空の画像（要るようになってから作る。それまでは 1 画素の仮の画像） */
+  private skyTex: GPUTexture;
   private readonly texS: GPUSampler;
   private texKey = '';
   /** 水盤の魚：魚だけを描いた画像（光と道のり・色・奥行き）、影の画像、形と模様 */
@@ -1858,6 +2674,7 @@ export class GpuRoomRenderer implements RoomRenderer {
     this.oceanS = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
     this.texS = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 4 });
     this.texArr = this.makeTextures();
+    this.skyTex = this.makeSky(1, 1, new Uint16Array(4));
 
     // 値はすべて core の同じ物を参照する（core が書き換えれば、そのまま描く値になる）
     this.uniforms = { ...core.shared, uCausOn: core.causOn, ...core.trace, ...core.display };
@@ -1896,12 +2713,13 @@ export class GpuRoomRenderer implements RoomRenderer {
         { binding: 13, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 14, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
         { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        tex(16),
       ],
     });
     // 水盤の魚：画面に出す段階で読む画像（光と道のり・色・影）と、魚を描くときの模様
     this.fishSampleLayout = device.createBindGroupLayout({
       label: 'room-fish-sample',
-      entries: [tex(0, 'unfilterable-float'), tex(1, 'unfilterable-float'), tex(2)],
+      entries: [tex(0, 'unfilterable-float'), tex(1, 'unfilterable-float'), tex(2), tex(3), { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } }],
     });
     this.fishDrawLayout = device.createBindGroupLayout({
       label: 'room-fish-draw',
@@ -1913,7 +2731,7 @@ export class GpuRoomRenderer implements RoomRenderer {
     this.objBuffer = device.createBuffer({ size: this.objData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, label: 'room-objects' });
     this.fishShadow = device.createTexture({ size: [FISH_SHADOW_SIZE, FISH_SHADOW_SIZE], format: 'r8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-fish-shadow' });
     const fullscreen = (code: string, format: GPUTextureFormat, label: string, extra: GPUBindGroupLayout[] = []): GPURenderPipeline => {
-      const module = device.createShaderModule({ code: head + code, label });
+      const module = device.createShaderModule({ code: shapeVariant(head + code, core.shapes, core.shell), label });
       return device.createRenderPipeline({
         label,
         layout: device.createPipelineLayout({ bindGroupLayouts: [this.mainLayout, ...extra] }),
@@ -1923,7 +2741,8 @@ export class GpuRoomRenderer implements RoomRenderer {
     };
     this.tracePipeline = fullscreen(traceShader, ACCUM, 'room-trace');
     this.displayPipeline = fullscreen(displayShader, gpu.format, 'room-display', [this.fishSampleLayout]);
-    const fmodule = device.createShaderModule({ code: head + fishShader, label: 'room-fish' });
+    this.curtainPipeline = fullscreen(curtainShader, CURTAIN, 'room-curtain');
+    const fmodule = device.createShaderModule({ code: shapeVariant(head + fishShader, core.shapes, core.shell), label: 'room-fish' });
     const fishBuffers: GPUVertexBufferLayout[] = [
       { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
       { arrayStride: 12, attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }] },
@@ -1953,7 +2772,7 @@ export class GpuRoomRenderer implements RoomRenderer {
     const causticLayout1 = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: CAUSTIC_PASS_BYTES } }],
     });
-    const cmodule = device.createShaderModule({ code: head + causticShader, label: 'room-caustic' });
+    const cmodule = device.createShaderModule({ code: shapeVariant(head + causticShader, core.shapes, core.shell), label: 'room-caustic' });
     const add: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one', operation: 'add' };
     this.causticPipeline = device.createRenderPipeline({
       label: 'room-caustic',
@@ -2001,12 +2820,19 @@ export class GpuRoomRenderer implements RoomRenderer {
       size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label,
     });
     this.fishT = { light: ft('rgba16float', 'room-fish-light'), alb: ft('rgba8unorm', 'room-fish-albedo'), depth: ft('depth24plus', 'room-fish-depth') };
+    this.curtainT?.destroy();
+    this.curtainT = device.createTexture({
+      size: [Math.max(1, Math.ceil(w / CURTAIN_DIV)), Math.max(1, Math.ceil(h / CURTAIN_DIV))], format: CURTAIN,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-curtain',
+    });
     this.fishSampleBind = device.createBindGroup({
       layout: this.fishSampleLayout,
       entries: [
         { binding: 0, resource: this.fishT.light.createView() },
         { binding: 1, resource: this.fishT.alb.createView() },
         { binding: 2, resource: this.fishShadow.createView() },
+        { binding: 3, resource: this.curtainT.createView() },
+        { binding: 4, resource: this.linearS },
       ],
     });
     this.rebind();
@@ -2030,6 +2856,7 @@ export class GpuRoomRenderer implements RoomRenderer {
         { binding: 13, resource: this.oceanS },
         { binding: 14, resource: this.texArr.createView({ dimension: '2d-array' }) },
         { binding: 15, resource: this.texS },
+        { binding: 16, resource: this.skyTex.createView() },
       ],
     });
     // 段階 1 は前の結果（i）を読んで、もう片方に書く。段階 2 は書いたばかりの方を読む
@@ -2044,6 +2871,12 @@ export class GpuRoomRenderer implements RoomRenderer {
     if (this.core.textures.key !== this.texKey) {
       this.texArr.destroy();
       this.texArr = this.makeTextures();
+      this.rebind();
+    }
+    if (this.core.skyWanted && !this.core.skyReady) {
+      this.skyTex.destroy();
+      this.skyTex = this.makeSky(SKY_W, SKY_H, skyData());
+      this.core.skyReady = true;
       this.rebind();
     }
     writeLayout(this.layout, this.uniforms, this.data);
@@ -2074,6 +2907,15 @@ export class GpuRoomRenderer implements RoomRenderer {
     }
 
     if (this.uniforms.uObjOn!.value) this.renderObjects(encoder);
+
+    // 光のカーテンの筋を、小さい画像で求める（出すときだけ）
+    if ((this.uniforms.uCurtOn!.value as number) > 0.5 && (this.uniforms.uCurtLook!.value as THREE.Vector4).x > 0 && this.curtainT) {
+      const cp = encoder.beginRenderPass({ colorAttachments: [{ view: this.curtainT.createView(), loadOp: 'clear', storeOp: 'store' }] });
+      cp.setPipeline(this.curtainPipeline);
+      cp.setBindGroup(0, this.displayBinds[this.current]!);
+      cp.draw(3);
+      cp.end();
+    }
 
     // 段階 2：画面に出す
     const display = encoder.beginRenderPass({ colorAttachments: [{ view: this.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
@@ -2183,6 +3025,13 @@ export class GpuRoomRenderer implements RoomRenderer {
   }
 
   // 面に貼る画像を、画像の束（2D 配列テクスチャ）にまとめて送る。縮小の段も、読み込んだときに作った画素を送る
+  // 星空の画像（rgba16float。中身は src/room/sky.ts）
+  private makeSky(w: number, h: number, data: Uint16Array<ArrayBuffer>): GPUTexture {
+    const t = this.gpu.device.createTexture({ size: [w, h], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST, label: 'room-sky' });
+    this.gpu.device.queue.writeTexture({ texture: t }, data, { bytesPerRow: w * 8 }, [w, h]);
+    return t;
+  }
+
   private makeTextures(): GPUTexture {
     const set = this.core.textures;
     this.texKey = set.key;
@@ -2216,9 +3065,11 @@ export class GpuRoomRenderer implements RoomRenderer {
 
   dispose(): void {
     this.accum?.forEach((t) => t.destroy());
+    this.curtainT?.destroy();
     for (const t of this.causticTex.values()) t.destroy();
     this.screenTex.destroy();
     this.texArr.destroy();
+    this.skyTex.destroy();
     this.fishT?.light.destroy();
     this.fishT?.alb.destroy();
     this.fishT?.depth.destroy();

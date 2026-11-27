@@ -38,6 +38,12 @@ export function moonEcliptic(d: number): { lambda: number; beta: number; distanc
   return { lambda, beta, distanceKm, D, M, Mp };
 }
 
+/** 日時 date の、経度 lon（度、東が正）の地方恒星時（度、0〜360） */
+export function localSiderealDeg(date: Date, lon: number): number {
+  const d = date.getTime() / 86400000 + 2440587.5 - 2451545.0;
+  return norm360(280.46061837 + 360.98564736629 * d + lon);
+}
+
 /** 日時 date に、緯度 lat・経度 lon（度、東が正）から見た月 */
 export function moonPosition(date: Date, lat: number, lon: number): MoonPosition {
   const d = date.getTime() / 86400000 + 2440587.5 - 2451545.0;

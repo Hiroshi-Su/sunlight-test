@@ -35,8 +35,9 @@
   .visuals-ui { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 16px; align-items: flex-start; }
   .visuals-ui .lil-gui.root { --width: 480px; }
   .room-ui { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 16px; align-items: flex-start; }
-  /* 画はパネルをスクロールしても見えるように、画面の上に付いてくる（sticky） */
-  #roomView { flex: 3 1 640px; height: 76vh; min-height: 420px; background: #111114; border-radius: 8px; overflow: hidden; position: sticky; top: 12px; z-index: 3; }
+  /* 画と、その下の状態表示の列。パネルをスクロールしても見えるように、画面の上に付いてくる（sticky）。画面の高さに収め、状態表示があふれたら、その中でスクロール */
+  .room-main { flex: 3 1 640px; min-width: 0; display: flex; flex-direction: column; gap: 12px; position: sticky; top: 12px; z-index: 3; max-height: calc(100vh - 24px); }
+  #roomView { flex: none; height: 76vh; min-height: 420px; background: #111114; border-radius: 8px; overflow: hidden; }
   /* 部屋の画面（描いた画像と、合わせるための線）。四隅の位置合わせでは、この箱ごと変形する */
   #roomStage { position: relative; width: 100%; height: 100%; transform-origin: 0 0; }
   #roomStage canvas { display: block; width: 100%; height: 100%; }
@@ -48,7 +49,7 @@
   #roomView:fullscreen { display: flex; align-items: center; background: #000; border-radius: 0; }
   #roomView.exhibit:fullscreen #roomStage { height: auto; aspect-ratio: 32 / 9; }
   /* 縮めて見る：32:9 の枠を、パネルの横ではなく行いっぱいの幅で出す */
-  #roomView.exhibit { flex: 1 1 100%; }
+  .room-main:has(#roomView.exhibit) { flex: 1 1 100%; }
   /* 原寸で見る：画面全体を覆い、3840×1080 をそのままの大きさで出す。はみ出す分はスクロール */
   #roomView.actual { position: fixed; inset: 0; z-index: 50; height: auto; min-height: 0; border-radius: 0; background: #000; overflow: auto; padding-top: 44px; box-sizing: border-box; }
   #roomView.actual #roomStage { width: var(--actual-w); height: var(--actual-h); }
@@ -60,7 +61,11 @@
   .room-side { flex: 0 0 380px; width: 380px; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
   #vstatus, #room-status { margin: 0; padding: 14px; min-width: 280px; flex: 1 1 280px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; font: 13px/1.7 ui-monospace, monospace; white-space: pre; }
   .room-ui .lil-gui.root { --width: 380px; }
-  #room-status { min-width: 0; flex: none; width: 100%; box-sizing: border-box; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #room-status { min-width: 0; flex: 1 1 auto; min-height: 0; overflow: auto; width: 100%; box-sizing: border-box; white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* FPS の色：60 以上は緑、50〜60 は黄、50 未満は赤 */
+  #room-status .fps-ok { color: #4ade80; }
+  #room-status .fps-mid { color: #facc15; }
+  #room-status .fps-low { color: #f87171; }
   .keys { color: var(--muted); font-size: 12px; margin-top: 8px; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; padding: 16px; }
   .stage { position: relative; width: 100%; aspect-ratio: 32 / 9; background: #000; }
@@ -137,10 +142,12 @@
   </div>
 
   <div class="room-ui">
-    <div id="roomView"><div id="roomStage"><canvas id="roomTrails"></canvas><canvas id="roomGuide"></canvas></div></div>
+    <div class="room-main">
+      <div id="roomView"><div id="roomStage"><canvas id="roomTrails"></canvas><canvas id="roomGuide"></canvas></div></div>
+      <pre id="room-status"></pre>
+    </div>
     <div class="room-side">
       <div id="room-panel"></div>
-      <pre id="room-status"></pre>
     </div>
   </div>
 

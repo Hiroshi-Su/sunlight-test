@@ -190,7 +190,7 @@ OpenWeather の代わりに、どちらも無料で商用に使え、問い合�
 | Visual Crossing | 規約からは読み取れない | はっきりしない | |
 | Tomorrow.io | ×（サイトで作った無料アカウントは商用禁止） | 「Powered by Tomorrow.io」とリンク | |
 
-**気象庁の使用条件**（[利用規約](https://www.jma.go.jp/jma/kishou/info/coment.html)・[ご利用上の留意事項](https://www.data.jma.go.jp/developer/ryuui.pdf)・[公共データ利用規約 第 1.0 版](https://www.digital.go.jp/resources/open_data/public_data_license_v1.0)）
+**気象庁の使用条件**（原文の言い回し・取り方・キャプションの例まで含めたくわしいまとめは `docs/jma-data.md`。[利用規約](https://www.jma.go.jp/jma/kishou/info/coment.html)・[ご利用上の留意事項](https://www.data.jma.go.jp/developer/ryuui.pdf)・[公共データ利用規約 第 1.0 版](https://www.digital.go.jp/resources/open_data/public_data_license_v1.0)）
 
 - 無料。**商用利用も可能**（留意事項に明記）。気象業務法の趣旨に反しない限り、二次利用に原則として制限はない。CC BY 4.0 に従って使ってもよい
 - 出典が「気象庁ホームページ」であることを書く（例：「出典：気象庁ホームページ（URL）」）
@@ -202,6 +202,8 @@ OpenWeather の代わりに、どちらも無料で商用に使え、問い合�
 - 確実な配信が要るときは、気象業務支援センターなどの有料の配信になる
 
 **MET Norway の使用条件**（[Licensing and Data Policy](https://api.met.no/doc/License)・[Terms of Service](https://api.met.no/doc/TermsOfService)・[Licensing and crediting](https://www.met.no/en/free-meteorological-data/Licensing-and-crediting)）
+
+（2026-11-25 に読み直したくわしいまとめと、作り方・準備したコードは `docs/met-norway.md`）
 
 - 無料。ライセンスは NLOD 2.0 と CC BY 4.0 で、**商用にも使える**
 - 出典は「MET Norway」（The Norwegian Meteorological Institute）。例：「Data from MET Norway」「Based on data from MET Norway」。データを取れるページへのリンクは必須ではない

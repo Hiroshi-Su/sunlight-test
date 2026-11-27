@@ -1,4 +1,4 @@
-import { type MoonPosition, moonPosition } from './moon.ts';
+import { type MoonPosition, localSiderealDeg, moonPosition } from './moon.ts';
 import bundledSite from '../config/site.json';
 import type { Heartbeat } from './bridge.ts';
 import { Clock } from './clock.ts';
@@ -296,7 +296,8 @@ function frame(now: number): void {
       ? { def, params: roomScreenParams(def), input, outMin: visualsConfig.output.min, outMax: visualsConfig.output.max }
       : null;
     moonNow = moonPosition(clock.date, roomSite.latitude, roomSite.longitude);
-    room.render({ solar: s, moon: moonNow, lightColor, sky: input.sky, screen }, roomUi.settings);
+    const stars = { lstDeg: localSiderealDeg(clock.date, roomSite.longitude), latDeg: roomSite.latitude };
+    room.render({ solar: s, moon: moonNow, lightColor, sky: input.sky, screen, stars }, roomUi.settings);
   } else {
     const { def, params: p, opts } = current(lit, lightColor);
     stage.setScene(def);

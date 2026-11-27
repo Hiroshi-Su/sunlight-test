@@ -11,3 +11,25 @@ src/img/test/
 docs/private/
 src/private/
 config/room.json
+data/
+
+# 手元だけに置くドキュメント（各モードのくわしい仕様・検証の記録・機材の選定・調べもの・重さの測定）。
+# 公開するのは、システムの構成と使い方に関するもの（README・docs/system.md・room-box.md・step-parts.md・weather.md・met-norway.md）だけ
+sola_city_projection_overview.md
+docs/room.md
+docs/visuals.md
+docs/verification.md
+docs/hardware.md
+docs/equipment.md
+docs/weather-options.md
+docs/jma-data.md
+docs/nature-data.md
+docs/clouds.md
+docs/effects-cost.md
+docs/room-cost.md
+docs/water-research.md
+docs/webgpu.md
+docs/windows-check.md
+docs/diagrams/prism-patterns.png
+docs/diagrams/*.vectorcraft
+.vscode/

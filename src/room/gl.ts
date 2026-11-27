@@ -3,9 +3,11 @@
 import * as THREE from 'three';
 import { GLSL_SIMPLEX3, glPass } from '../scenes/shader.ts';
 import type { SceneInstance } from '../scenes/types.ts';
-import { CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type RoomCore, type RoomFrame } from './core.ts';
-import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, type RoomScreenImage } from './model.ts';
-import { MAX_ROOM_PRIMS } from './step.ts';
+import { CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type RoomCore, type RoomFrame, CURTAIN_DIV, shapeVariant } from './core.ts';
+import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_TEX_PARTS, TEX_SURFACES, type RoomScreenImage } from './model.ts';
+import { MAX_FILLETS, MAX_ROOM_PRIMS } from './step.ts';
+import { MAX_SHELL_COLUMNS, MAX_SHELL_HOLES } from './step-shell.ts';
+import { SKY_H, SKY_W, skyData } from './sky.ts';
 import { TEX_SIZE } from './textures.ts';
 import { WATER_ABSORPTION, WATER_GLSL, WATER_IOR } from './water.ts';
 import { MODEL_TEX_SIZE } from './model-load.ts';
@@ -56,6 +58,13 @@ uniform vec3 uSeaGlintE;     // その光の強さ
 uniform vec3 uMoonDisk;      // 窓から見える月：描くか（1 = 描く）・見かけの半径の sin・満ち欠けの形を描くか
 uniform vec3 uMoonDiskL;     // 月の円盤の明るさ（放射輝度）
 uniform vec3 uMoonSunDir;    // 太陽のある方向（月の満ち欠けの形を決める。夜は地平線の下）
+uniform vec4 uStars;         // 星空：見え方（0 = 描かない）・立方体の 1 面の区切りの数・またたきの強さ・時刻（秒）
+uniform vec3 uStarL;         // いちばん明るい星の明るさ
+uniform vec3 uStarX;         // 赤道座標の軸（赤経 0°・赤経 90°・天の北極）の、部屋の座標での向き
+uniform vec3 uStarY;
+uniform vec3 uStarZ;
+uniform vec4 uStarC;         // 本物の星の並びで描くか・星座の線の濃さ・天の川の明るさ・計算で作った暗い星の明るさ
+uniform highp sampler2D uSkyTex; // 星空の画像（src/room/sky.ts：赤経・赤緯の地図＋星の表）
 uniform float uGlassMask;    // ガラスの壁の面（ビット：1 = +x 右、2 = −x 左、4 = 天井、16 = 手前、32 = 奥）
 uniform float uOpenMask;     // 窓（壁いっぱいの穴）にする面のうち、1 つ目・2 つ目の窓で表せないもの（ビットは uGlassMask と同じ。左右の壁を両方窓にしたときなど）
 // ガラスの仕様は面ごと（面の番号で引く。0 = 右、1 = 左、2 = 天井、4 = 手前、5 = 奥。3（床）は使わない）
@@ -104,6 +113,12 @@ uniform vec4 uOrgEdge;
 uniform vec2 uOrgLook;
 uniform vec4 uOrgShape;      // F：縁が揺れる大きさ（m）・模様の大きさ（m）・形の変化の進み・内側の淡い色
 uniform float uShimOn;       // H：水のきらめきを重ねる強さ（0 = 出さない）
+uniform float uCurtOn;       // I：光のカーテン（1 = 出す）
+uniform vec4 uCurtShape;     // I：すき間の幅（m）・細長さ・しきい値・縁のやわらかさ
+uniform vec4 uCurtLook;      // I：空気の中の筋の濃さ・前に散る度合い（g）・カーテンの外の日差し・形の変化の進み
+uniform float uCurtFuse;     // I：H と融合（0 = しない、1 = カーテン主体、2 = H 主体：面に影を出さない）
+uniform vec4 uCurtSrc;       // I：光の出どころ（x：0 = 日差し（太陽・月）、1 = 真上の別の光）・y：真上の光が天井・壁をすり抜ける（1）か窓・ガラスを通る所だけ（0）・zw：真上の光のときの、すき間を伸ばす向きに垂直な向き
+uniform vec3 uCurtE;         // I：真上の光の明るさと色
 uniform vec4 uShimShape;     // H：網目の大きさ（m）・線の太さ・ゆがみ・形の変化の進み
 uniform vec4 uShimLook;      // H：線のない所の明るさ・線の明るさ・虹のずれ・膜の虹色の濃さ
 uniform vec4 uShimColor;     // H：線の縁の色の数・虹の色の範囲の始め・終わり・色の濃さ
@@ -149,12 +164,42 @@ uniform float uPrimCount;
 uniform vec3 uPrimO[MAX_ROOM_PRIMS];    // 面の角
 uniform vec3 uPrimU[MAX_ROOM_PRIMS];    // 面の 2 辺（平行四辺形。三角形なら角と 2 辺の先の 3 点）
 uniform vec3 uPrimV[MAX_ROOM_PRIMS];
-uniform vec3 uPrimInfo[MAX_ROOM_PRIMS]; // x = 面の番号（0〜5 = 外枠の面、8〜13 = 部屋の中の物（8 + 向き））、y = 1 なら三角形、z = 1 なら軸にそった長方形（uPrimO・uPrimU が両端の角）
+uniform vec3 uPrimInfo[MAX_ROOM_PRIMS]; // x = 面の番号（0〜5 = 外枠の面、8〜13 = 部屋の中の物（8 + 向き）、16 + i = 向きを面ごとに持つ面）、y = 三角形か（1 の位）と向きの出し方（2 で割った値。src/room/core.ts の setMesh）、z = 1 なら軸にそった長方形（uPrimO・uPrimU が両端の角）
+uniform vec3 uPrimN[MAX_ROOM_PRIMS];    // 丸みの面を分けた面：丸みの中心（円柱面は軸の上の点、ドーナツ形の面は細い円の中心）
 uniform vec3 uPrimBoxMin, uPrimBoxMax; // 面をまとめて囲む直方体
+// 式で描く丸み（src/room/step.ts の analyticShapes。src/room/core.ts の setMesh）。面の番号は、角の丸み 1024 + 8j + 向き、窓枠の板 1056 + 向き、窓枠の開口の内側 1064 + 向き
+const int MAX_FILLETS = ${MAX_FILLETS};
+uniform float uFilletCount;
+uniform float uFilletOpen; // 窓にする角の丸み（ビット：j 番目）
+uniform vec3 uFilletC[MAX_FILLETS]; // 円柱の軸の上の点
+uniform vec3 uFilletR[MAX_FILLETS]; // 半径・軸の向きの範囲
+uniform vec3 uFilletS[MAX_FILLETS]; // 軸の番号・丸みのある側・面の向きの番号
+uniform float uFrameOn;
+uniform vec3 uFrameAx;   // 板に垂直な軸の番号・部屋の内側の向き・面の向きの番号
+uniform vec3 uFrameZ;    // 板の部屋側の面の位置・奥の外枠の面の位置
+uniform vec4 uFrameRect; // 開口の範囲 u0, u1, v0, v1
+uniform vec4 uFrameRad;  // 開口の角の丸みの半径 u0v0, u1v0, u0v1, u1v1
+uniform vec3 uFilletA[MAX_FILLETS], uFilletB[MAX_FILLETS], uFilletD[MAX_FILLETS]; // 軸の向きと、軸でない 2 つの向き（丸みのある側が +）
+uniform vec3 uFrameK, uFrameU, uFrameV; // 板に垂直な軸・u・v の向き
+// 曲面の部屋（src/room/step-shell.ts）。平面の形 |x/a|^n + |z/b|^n = 1 の壁と、多項式の高さの天井
+uniform vec4 uShellP;        // a・b・n・奥の壁の範囲（|x| ≤ これ）
+uniform vec4 uShellQ;        // 横の開口の上の梁の下の高さ・窓の x の半幅・窓の下の高さ・天井の穴の数
+uniform vec4 uShellC[3];     // 天井の高さの係数：y = Σ uShellC[i][j] · (x/a)^(2i) · (−z/b)^j
+uniform vec4 uShellHW;       // 天井の穴の x の半幅（3 つ）・柱の数
+uniform vec4 uShellHole[${MAX_SHELL_HOLES * 8}]; // 天井の穴 k：輪郭の所ごとの z の奥側（8k〜8k+3）・手前側（8k+4〜8k+7）
+uniform vec4 uShellWin[4];   // 窓の輪郭の所ごとの上の高さ
+uniform vec4 uShellCol[${MAX_SHELL_COLUMNS}];  // 柱：側（+1 = +x）・平面の形の角度の範囲
+uniform vec4 uShellColS[${MAX_SHELL_COLUMNS}]; // 柱の弓なり：内側の面の s = x + y·高さ + z·高さ²、w = 柱の奥行き（s の差）
+uniform vec4 uShellT;        // 部材の厚み：天井の板の厚さ・（使わない）・（使わない）・奥の壁の外側の s（s は平面の形の大きさ。壁の内側の面で 1）
+uniform vec4 uShellIt;       // ループの回数：（使わない 2 つ）・穴と窓の縁を探す点の最大（8）・縁を詰める 2 分法（8）。uniform にして、コンパイラーがループを展開しないようにする（WebGL2 でシェーダーが大きくなりすぎるため）
+uniform vec4 uShellBeam;     // 梁の内側と外側の s
+uniform vec4 uShellBoxLo;    // 建物全体を囲む箱の小さい角（部屋の外から見るとき）
+uniform vec4 uShellBoxHi;    // 同じく大きい角・w = 部材を探す回数
 // 面に貼る画像（面のまとまりごと：0〜5 = 面の向き、6 = 部屋の中の物）。src/room/textures.ts
 uniform float uTexOn;
-uniform vec3 uTexA[7];       // 画像の束の何枚目か（−1 = 貼らない）・1 / 画像の幅（m）・1 / 画像の高さ（m）
-uniform vec3 uTexB[7];       // 明るさの倍率
+uniform vec3 uTexA[${TEX_SURFACES.length + MAX_TEX_PARTS}];       // 画像の束の何枚目か（−1 = 貼らない）・1 / 画像の幅（m）・1 / 画像の高さ（m）。7 番目からは STEP の部品ごと
+uniform vec3 uTexB[${TEX_SURFACES.length + MAX_TEX_PARTS}];       // 明るさの倍率
+uniform vec4 uPartA, uPartB, uPartF; // 面ごとの STEP の部品の番号 + 1（src/room/core.ts の setMesh）
 uniform highp sampler2DArray uTexArr;
 
 const float PI = 3.14159265358979;
@@ -261,12 +306,437 @@ float meshExit(vec3 o, vec3 d, float t, inout int face) {
     if (a < 0.0 || a > 1.0) continue;
     vec3 qv = cross(s, e1);
     float b = dot(d, qv) * inv;
-    if (b < 0.0 || b > 1.0 || (uPrimInfo[i].y > 0.5 && a + b > 1.0)) continue;
+    if (b < 0.0 || b > 1.0 || ((int(info.y + 0.5) & 1) == 1 && a + b > 1.0)) continue;
     float ti = dot(e2, qv) * inv;
     if (ti > 1e-5 && ti < t) { t = ti; face = int(uPrimInfo[i].x + 0.5); }
   }
   return t;
 }
+
+// ---- 式で描く丸み ----
+// 窓枠の開口（角の丸い四角）の、点 q（u, v）がある角の丸みの中心と半径。q が角の丸みの範囲（角の正方形）になければ false
+bool rrCorner(vec2 q, out vec2 c, out float r) {
+  vec4 R = uFrameRect;
+  bool hu = q.x > (R.x + R.y) * 0.5;
+  float rt = hu ? uFrameRad.w : uFrameRad.z, rb = hu ? uFrameRad.y : uFrameRad.x;
+  if (q.y > R.w - rt) { r = rt; c = vec2(hu ? R.y - r : R.x + r, R.w - r); }
+  else if (q.y < R.z + rb) { r = rb; c = vec2(hu ? R.y - r : R.x + r, R.z + r); }
+  else { r = 0.0; c = vec2(0.0); return false; }
+  return r > 0.0 && (hu ? q.x > c.x : q.x < c.x);
+}
+// 点 q（u, v）が開口の中か
+bool inRR(vec2 q) {
+  vec4 R = uFrameRect;
+  if (q.x < R.x || q.x > R.y || q.y < R.z || q.y > R.w) return false;
+  vec2 c; float r;
+  return !rrCorner(q, c, r) || length(q - c) <= r;
+}
+// 開口の中の点 p（u, v）から向き d（u, v。3 次元の向きの成分のまま）に進んで、開口の縁に出るまでの距離。
+// 四角の縁に出る所が角の正方形の中なら、その角の丸みの円から出る所
+float rrExit(vec2 p, vec2 d) {
+  vec4 R = uFrameRect;
+  float tu = d.x > 1e-9 ? (R.y - p.x) / d.x : d.x < -1e-9 ? (R.x - p.x) / d.x : 1e9;
+  float tv = d.y > 1e-9 ? (R.w - p.y) / d.y : d.y < -1e-9 ? (R.z - p.y) / d.y : 1e9;
+  float t = min(tu, tv);
+  if (t >= 1e9) return 1e9;
+  vec2 c; float r;
+  if (!rrCorner(p + d * t, c, r)) return t;
+  vec2 m = p - c;
+  float a = dot(d, d), b = dot(m, d), cc = dot(m, m) - r * r;
+  float disc = b * b - a * cc;
+  return disc < 0.0 ? t : (-b + sqrt(disc)) / a;
+}
+// 角の丸み・窓枠のうち、距離 t より手前で光線が当たるもの。当たれば、その面の番号と距離にする
+float analyticExit(vec3 o, vec3 d, float t, inout int face) {
+  for (int j = 0; j < MAX_FILLETS; j++) {
+    if (float(j) >= uFilletCount) break;
+    vec3 RR = uFilletR[j], eb = uFilletB[j], ec = uFilletD[j];
+    vec3 oc = o - uFilletC[j];
+    // 軸に垂直な面に写した、円の中心から見た位置と向き（丸みのある側が +）
+    vec2 m = vec2(dot(oc, eb), dot(oc, ec));
+    vec2 dd = vec2(dot(d, eb), dot(d, ec));
+    float A = dot(dd, dd);
+    if (A < 1e-12) continue;
+    float B = dot(m, dd), disc = B * B - A * (dot(m, m) - RR.x * RR.x);
+    if (disc < 0.0) continue;
+    // 部屋は円柱の内側なので、円から出る所（大きい方の解）
+    float th = (-B + sqrt(disc)) / A;
+    if (th <= 1e-5 || th >= t) continue;
+    vec2 h = m + dd * th;
+    float ha = dot(o + d * th, uFilletA[j]);
+    if (h.x <= 0.0 || h.y <= 0.0 || ha < RR.y || ha > RR.z) continue;
+    t = th;
+    face = 1024 + 8 * j + int(uFilletS[j].z + 0.5);
+  }
+  if (uFrameOn > 0.5) {
+    float sg = uFrameAx.y, zf = uFrameZ.x, zb = uFrameZ.y;
+    int fdir = int(uFrameAx.z + 0.5);
+    float pk = dot(o, uFrameK), dk = dot(d, uFrameK);
+    vec2 pq = vec2(dot(o, uFrameU), dot(o, uFrameV)), dq = vec2(dot(d, uFrameU), dot(d, uFrameV));
+    float t0 = 0.0;
+    if ((pk - zf) * sg > 0.0) {
+      // 部屋の側から：板の面に着いた所が開口の外なら板、中なら開口の中を進む
+      if (dk * sg >= 0.0) return t;
+      float tf = (zf - pk) / dk;
+      if (tf >= t) return t;
+      vec2 q = pq + dq * tf;
+      if (!inRR(q)) {
+        if (tf > 1e-5) { t = tf; face = 1056 + fdir; }
+        return t;
+      }
+      pq = q;
+      pk = zf;
+      t0 = tf;
+    }
+    float te = rrExit(pq, dq);
+    float zz = pk + dk * te;
+    if ((zz - zb) * sg > 0.0 && (zz - zf) * sg <= 0.0 && t0 + te > 1e-5 && t0 + te < t) { t = t0 + te; face = 1064 + fdir; }
+  }
+  return t;
+}
+
+// カメラの光線を追っている間だけ true（部材の縁を細かく求める）
+bool gPrecise = false;
+// ---- 曲面の部屋（式で描く）----
+// 面の番号：壁は 1088 + 向き（奥の壁 5・横は +x 側 0 / −x 側 1）、天井は 1098（向き 2）。開口の所で部材の厚みに当たったときは、それに 16 を足す（1104〜。開口ではない）
+// #shell
+// 平面の形の式（内側で負）
+// pow(0, n) は GPU によって数でない値（NaN）になり、x = 0・z = 0 の所で計算が抜ける（奥の窓の縁の真ん中に縦の筋が出た）。0 にしないよう 1e-6 で止める
+float shellSe(vec2 q) {
+  vec2 r = max(abs(q) / uShellP.xy, vec2(1e-6));
+  return pow(r.x, uShellP.z) + pow(r.y, uShellP.z) - 1.0;
+}
+// 天井の高さ（x, z）と、その傾き（∂y/∂x, ∂y/∂z）
+float shellCeil(vec2 q, out vec2 g) {
+  float xa = q.x / uShellP.x, zb = max(-q.y, 0.0) / uShellP.y;
+  vec4 zj = vec4(1.0, zb, zb * zb, zb * zb * zb), dz = vec4(0.0, 1.0, 2.0 * zb, 3.0 * zb * zb) / -uShellP.y;
+  float x2 = xa * xa;
+  vec3 xi = vec3(1.0, x2, x2 * x2), dx = vec3(0.0, 2.0 * xa, 4.0 * x2 * xa) / uShellP.x;
+  float h = 0.0;
+  g = vec2(0.0);
+  for (int i = 0; i < 3; i++) {
+    h += xi[i] * dot(uShellC[i], zj);
+    g += vec2(dx[i] * dot(uShellC[i], zj), xi[i] * dot(uShellC[i], dz));
+  }
+  return h;
+}
+// 輪郭（16 か所の値。base は vec4 の何番目から）を |x| = u で読む。輪郭の所は u = hw · sin(π/2 · k / 15)
+float shellProfile(int which, int base, float u, float hw) {
+  float s = asin(clamp(u / hw, 0.0, 1.0)) * (30.0 / PI);
+  s = s >= 0.0 ? s : 0.0; // 位置が数でない（NaN）とき：配列の外を読まない（WebGL2 では GPU が止まる）
+  int i = clamp(int(s), 0, 14);
+  float f = s - float(i);
+  int j = i + 1;
+  float a = which == 0 ? uShellHole[base + (i >> 2)][i & 3] : uShellWin[i >> 2][i & 3];
+  float b = which == 0 ? uShellHole[base + (j >> 2)][j & 3] : uShellWin[j >> 2][j & 3];
+  return mix(a, b, f);
+}
+// 柱 k の内側の面の s（高さ y で。柱は外へ弓なりに曲がる）
+float shellBow(int k, float y) { vec4 c = uShellColS[k]; return max(1.0, c.x + y * (c.y + y * c.z)); }
+// p（平面の形の大きさ s の所）が柱の中か。中なら柱の番号、外なら −1
+int shellColumnAt(vec3 p, float s) {
+  float side = p.x > 0.0 ? 1.0 : -1.0, th = atan(-p.z / uShellP.y, abs(p.x) / uShellP.x);
+  for (int k = 0; k < int(uShellHW.w); k++) {
+    vec4 c = uShellCol[k];
+    if (c.x != side || th < c.y || th > c.z) continue;
+    float si = shellBow(k, p.y);
+    if (s >= si - 1e-3 && s <= si + uShellColS[k].w) return k;
+  }
+  return -1;
+}
+// 天井の穴の中か（正で穴の中。値は輪郭までのおおよその距離、m）
+float shellHoleF(vec2 q) {
+  float u = abs(q.x), f = -1e3;
+  for (int k = 0; k < int(uShellQ.w); k++) {
+    float hw = uShellHW[k];
+    if (u > hw) { f = max(f, hw - u); continue; }
+    f = max(f, min(hw - u, min(q.y - shellProfile(0, 8 * k, u, hw), shellProfile(0, 8 * k + 4, u, hw) - q.y)));
+  }
+  return f;
+}
+// 奥の壁の窓の中か（q = (x, y)。正で窓の中）
+float shellWinF(vec2 q) {
+  float u = abs(q.x), hw = uShellQ.y;
+  if (hw < 0.0) return -1e3;
+  return min(hw - u, min(q.y - uShellQ.z, shellProfile(1, 0, min(u, hw), hw) - q.y));
+}
+// 平面の形の大きさ s（壁の内側の面で 1）と、その傾き
+float shellS(vec2 q) { return pow(max(shellSe(q) + 1.0, 0.0), 1.0 / uShellP.z); }
+vec2 shellSGrad(vec2 q, float s) {
+  vec2 r = max(abs(q) / uShellP.xy, vec2(1e-6));
+  float n1 = uShellP.z - 1.0;
+  return vec2(pow(r.x, n1) / uShellP.x, pow(r.y, n1) / uShellP.y) * sign(q) * pow(max(s, 1e-3), -n1);
+}
+// 曲面の部屋の開口（光と景色が通る所）か：天井の穴・奥の壁の窓・横の梁の下（柱の所を除く）。部材の面（1104〜）は開口ではない
+bool shellOpen(int face, vec3 p) {
+  if (face >= 1104) return false;
+  if (face >= 1096) return shellHoleF(p.xz) >= 0.0;
+  if (abs(p.x) <= uShellP.w) return shellWinF(p.xy) >= 0.0;
+  if (p.y >= uShellQ.x) return false;
+  return shellColumnAt(p, 1.0) < 0; // 壁の内側の面（s = 1）の所として確かめる（s を求める pow を省く）
+}
+// 部屋の内側を向く向き。部材の面（1104〜）は、天井の穴・窓の内側の面なら開口の中へ、梁の下の面なら下へ、柱なら柱の外へ
+vec3 shellNormal(int face, vec3 p) {
+  // 部屋の外から見た部材の外側の面（1120〜）：天井の上の面は上へ、手前の面は手前へ、ほかは平面の形の外へ
+  if (face >= 1120) {
+    int dr = face & 7;
+    if (dr == 2) { vec2 g; shellCeil(p.xz, g); return normalize(vec3(-g.x, 1.0, -g.y)); }
+    if (dr == 4) return vec3(0.0, 0.0, 1.0);
+    vec2 r = max(abs(p.xz) / uShellP.xy, vec2(1e-6));
+    float n1 = uShellP.z - 1.0;
+    return normalize(vec3(pow(r.x, n1) / uShellP.x * sign(p.x), 0.0, pow(r.y, n1) / uShellP.y * sign(p.z)));
+  }
+  if (face >= 1104) {
+    int dr = face & 7;
+    const float E = 0.005;
+    if (dr == 2) {
+      vec2 g = vec2(shellHoleF(p.xz + vec2(E, 0.0)) - shellHoleF(p.xz - vec2(E, 0.0)), shellHoleF(p.xz + vec2(0.0, E)) - shellHoleF(p.xz - vec2(0.0, E)));
+      return normalize(vec3(g.x, 1e-6, g.y));
+    }
+    if (dr == 5) {
+      vec2 g = vec2(shellWinF(p.xy + vec2(E, 0.0)) - shellWinF(p.xy - vec2(E, 0.0)), shellWinF(p.xy + vec2(0.0, E)) - shellWinF(p.xy - vec2(0.0, E)));
+      return normalize(vec3(g, 1e-6));
+    }
+    if (abs(p.y - uShellQ.x) < 2e-3) return vec3(0.0, -1.0, 0.0);
+    // 柱：いちばん近い面（内側の面・両横の面）。距離は m に直してくらべる
+    float side = p.x > 0.0 ? 1.0 : -1.0, X = abs(p.x) / uShellP.x, Z = -p.z / uShellP.y, th = atan(Z, X), s = shellS(p.xz);
+    float best = 1e9;
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    for (int k = 0; k < int(uShellHW.w); k++) {
+      vec4 c = uShellCol[k];
+      if (c.x != side) continue;
+      float rr = length(p.xz);
+      vec3 gth = normalize(vec3(-side * Z / uShellP.x, 0.0, -X / uShellP.y));
+      if (abs(th - c.y) * rr < best) { best = abs(th - c.y) * rr; n = -gth; }
+      if (abs(th - c.z) * rr < best) { best = abs(th - c.z) * rr; n = gth; }
+      if (th >= c.y && th <= c.z) {
+        vec4 w = uShellColS[k];
+        float dIn = abs(s - shellBow(k, p.y)) * uShellP.x;
+        if (dIn < best) {
+          best = dIn;
+          vec2 gs = shellSGrad(p.xz, s);
+          n = -normalize(vec3(gs.x, -(w.y + 2.0 * w.z * p.y), gs.y));
+        }
+      }
+    }
+    return n;
+  }
+  if (face >= 1096) {
+    vec2 g;
+    shellCeil(p.xz, g);
+    return normalize(vec3(g.x, -1.0, g.y));
+  }
+  vec2 r = max(abs(p.xz) / uShellP.xy, vec2(1e-6));
+  float n1 = uShellP.z - 1.0;
+  vec2 gr = vec2(pow(r.x, n1) / uShellP.x, pow(r.y, n1) / uShellP.y) * sign(p.xz);
+  return -normalize(vec3(gr.x, 0.0, gr.y));
+}
+// 横の開口の外の柱・梁：柱の両横の面（部屋の中心を通る縦の平面 θ = 一定）・柱の内側の面（弓なり）・梁の下の面（y = 梁の下の高さ）に当たれば距離。なければ −1。
+// ds：p での s の増え方（光線の長さあたり）、sp：p の s
+float shellMember(vec3 p, vec3 d, float ds, float sp) {
+  float side = p.x > 0.0 ? 1.0 : -1.0, best = -1.0;
+  if (d.y > 1e-5) {
+    float tb = (uShellQ.x - p.y) / d.y;
+    if (shellS((p + d * tb).xz) <= uShellBeam.y) best = tb;
+  }
+  for (int k = 0; k < int(uShellHW.w); k++) {
+    vec4 c = uShellCol[k], w = uShellColS[k];
+    if (c.x != side) continue;
+    // 両横の面
+    for (int j = 0; j < 2; j++) {
+      float th = j == 0 ? c.y : c.z;
+      vec3 n = vec3(side * sin(th) / uShellP.x, 0.0, cos(th) / uShellP.y);
+      float dn = dot(n, d);
+      if (abs(dn) < 1e-7) continue;
+      float tp = -dot(n, p) / dn;
+      if (tp <= 1e-5 || (best >= 0.0 && tp >= best)) continue;
+      vec3 q = p + d * tp;
+      if (q.x * side <= 0.0 || q.z > 0.0 || q.y < 0.0 || q.y > uShellQ.x) continue;
+      float sq = shellS(q.xz), si = shellBow(k, q.y);
+      if (sq < si - 1e-3 || sq > si + w.w) continue;
+      best = tp;
+    }
+    // 内側の面：s ≈ sp + ds·t と、弓なりの式 bow(y)（y = p.y + d.y·t）が等しくなる所（t の 2 次方程式）。ニュートン法 1 回で直す
+    float A = -w.z * d.y * d.y, B = ds - d.y * (w.y + 2.0 * w.z * p.y), C = sp - (w.x + p.y * (w.y + p.y * w.z));
+    if (C >= 0.0) continue; // p で柱の内側の面より外（柱の足もと・上の端）：内側の面の所の確かめ（shellOpen）で扱う
+    float ti;
+    if (abs(A) < 1e-8) ti = -C / B;
+    else {
+      float disc = B * B - 4.0 * A * C;
+      if (disc < 0.0) continue;
+      float sq = sqrt(disc), r1 = (-B - sq) / (2.0 * A), r2 = (-B + sq) / (2.0 * A);
+      ti = min(r1, r2) > 0.0 ? min(r1, r2) : max(r1, r2);
+    }
+    if (ti <= 1e-5 || (best >= 0.0 && ti >= best)) continue;
+    vec3 q = p + d * ti;
+    ti -= (shellS(q.xz) - shellBow(k, q.y)) / max(ds - d.y * (w.y + 2.0 * w.z * q.y), 1e-4);
+    q = p + d * ti;
+    float th = atan(-q.z / uShellP.y, abs(q.x) / uShellP.x);
+    if (ti <= 1e-5 || th < c.y || th > c.z || q.y < 0.0 || q.y > uShellQ.x) continue;
+    best = ti;
+  }
+  return best;
+}
+// 部材の立体：内側の面の開口の所 p を抜けた光線が、部材（天井の板・奥の壁・柱・梁）の側面に当たれば、そこまで進めて面の番号に 16 を足す。
+// 天井の穴・窓の内側の面は、開口の中かを表す値 f（縁までのおおよその距離）を、部材の厚みの中の何か所か（uShellIt.z）で確かめ、外に出た区間を直線とみて縁を出す
+// （穴と穴の間の細い帯（約 15cm）を斜めに見る光線が、帯を飛び越さないように細かく確かめる）。
+// 部材の中から出る光線（側面で照り返した光線）は、開口の中へ出るとして扱う（部屋の中へ戻る光は数えない）
+float shellSolid(vec3 o, vec3 d, float t, inout int face) {
+  vec3 p = o + d * t;
+  int which = face >= 1096 ? 0 : (abs(p.x) <= uShellP.w ? 1 : 2);
+  float L, ds = 0.0, sp = 1.0;
+  if (which == 0) {
+    vec2 g;
+    shellCeil(p.xz, g);
+    // 残りの厚み：内側の面からなら板の厚さ。部材の中から出る光線（側面から日差しを確かめるとき）は、上の面までの残り
+    L = max(shellCeil(p.xz, g) + uShellT.x - p.y, 0.0) / max(d.y - dot(g, d.xz), 1e-3);
+  } else {
+    // 外へ進むと s が増える。s が sk になる所までの距離は、おおよそ (sk − 1) / (ds/dt)
+    vec2 r = max(abs(p.xz) / uShellP.xy, vec2(1e-6));
+    float n1 = uShellP.z - 1.0;
+    ds = dot(vec2(pow(r.x, n1) / uShellP.x, pow(r.y, n1) / uShellP.y) * sign(p.xz), d.xz);
+    if (ds <= 1e-4) return t;
+    sp = max(shellS(p.xz), 1.0);
+    L = max(uShellT.w - sp, 0.0) / ds;
+  }
+  float e = -1.0;
+  if (which < 2) {
+    // 開口の中かの値 f（縁までのおおよその距離）を、部材の厚みの中の何か所かで確かめる。
+    // 光線が厚みの中で横に進む長さ（travel）より縁から十分遠ければ、縁は越えないので確かめない。確かめる所の数は、横に進む長さ 6cm ごとに 1 つ（最大 uShellIt.z）。
+    // 穴と穴の間の細い帯（約 15cm）を飛び越さず、ほとんどの光線（開口から空を見る光線）では 1〜2 か所で済む（いつも 8 か所だと、部屋全体が約 1.4 倍重かった）
+    float a = 0.0, f0 = which == 0 ? shellHoleF(p.xz) : shellWinF(p.xy);
+    if (f0 < 0.0) return t;
+    float travel = L * length(which == 0 ? d.xz : d.xy);
+    if (f0 <= 2.0 * travel + 0.01) {
+      int N = clamp(int(ceil(travel / 0.06)), 1, int(uShellIt.z));
+      for (int k = 1; k <= N; k++) {
+        float tk = L * float(k) / float(N);
+        vec3 q = p + d * tk;
+        if ((which == 0 ? shellHoleF(q.xz) : shellWinF(q.xy)) < 0.0) {
+          // カメラの光線（gPrecise）だけ、縁を 2 分法（uShellIt.w 回）で詰め、部材の側（開口の外）の点にする。粗いままだと、そこから日差しを確かめる点が開口の内と外にばらつき、格子の模様が出た。
+          // 日差しが届くかの確かめは、当たるかどうかだけ分かればよいので詰めない
+          float b = tk;
+          for (int j = 0; j < (gPrecise ? int(uShellIt.w) : 0); j++) {
+            float m = 0.5 * (a + b);
+            vec3 qm = p + d * m;
+            if ((which == 0 ? shellHoleF(qm.xz) : shellWinF(qm.xy)) < 0.0) b = m; else a = m;
+          }
+          e = max(b, 1e-4);
+          break;
+        }
+        a = tk;
+      }
+    }
+  } else if (shellOpen(face, p)) e = shellMember(p, d, ds, sp);
+  if (e > 0.0) { t += e; face += 16; }
+  return t;
+}
+// ---- 部屋の外から見る（建物の外側）----
+// 部屋の中（平面の形の内側・手前より奥・部屋の箱の下（水盤の底）と天井の下の面の間）か
+bool shellInterior(vec3 p) {
+  vec2 g;
+  return shellSe(p.xz) < 0.0 && p.z < 0.0 && p.y > uRoomMin.y && p.y < shellCeil(p.xz, g);
+}
+// 部材の中か：正なら部材の中（値は面までのおおよその距離、m）。k：0 天井の板・1 奥の壁・3 梁・2 + 4i 柱 i
+float shellSolidF(vec3 p, out int k) {
+  vec2 g;
+  float c = shellCeil(p.xz, g), s = shellS(p.xz), A = uShellP.x, u = abs(p.x), top = c + uShellT.x - p.y, fz = -p.z;
+  // 天井の板
+  float best = min(min(min((1.0 - s) * A, p.y - c), min(top, -shellHoleF(p.xz))), fz);
+  k = 0;
+  // 奥の壁（床から天井の上の面まで）
+  float f = min(min(min((s - 1.0) * A, (uShellT.w - s) * A), min(p.y, top)), min(uShellP.w + 0.08 - u, -shellWinF(p.xy)));
+  if (f > best) { best = f; k = 1; }
+  // 梁（横）
+  f = min(min(min((s - 1.0) * A, (uShellBeam.y - s) * A), min(p.y - uShellQ.x, top)), min(u - uShellP.w, fz));
+  if (f > best) { best = f; k = 3; }
+  // 柱（床から天井の上の面まで。弓なり）
+  float side = p.x > 0.0 ? 1.0 : -1.0, th = atan(-p.z / uShellP.y, u / uShellP.x), rr = length(p.xz);
+  for (int i = 0; i < int(uShellHW.w); i++) {
+    vec4 cc = uShellCol[i];
+    if (cc.x != side) continue;
+    float si = shellBow(i, p.y);
+    f = min(min(min((th - cc.y) * rr, (cc.z - th) * rr), min((s - si) * A, (si + uShellColS[i].w - s) * A)), min(min(p.y, top), fz));
+    if (f > best) { best = f; k = 2 + 4 * i; }
+  }
+  return best;
+}
+// 部屋の外から当たった部材の面の番号：いちばん近い面で決める。外側の面は 1120 + 向き（天井の上 2・手前 4）
+int shellOuterFace(vec3 q, int k) {
+  vec2 g;
+  float c = shellCeil(q.xz, g), s = shellS(q.xz), A = uShellP.x, u = abs(q.x), top = c + uShellT.x - q.y, fz = -q.z;
+  int wall = 1088 + (u <= uShellP.w ? 5 : (q.x > 0.0 ? 0 : 1));
+  if (k == 0) {
+    float h = -shellHoleF(q.xz), bot = q.y - c, m = min(min(min((1.0 - s) * A, bot), min(top, h)), fz);
+    return m == top ? 1122 : m == fz ? 1124 : m == h ? 1114 : m == bot ? 1098 : wall + 32;
+  }
+  if (k == 1) {
+    float w = -shellWinF(q.xy), m = min(min((uShellT.w - s) * A, w), min(top, (s - 1.0) * A));
+    return m == top ? 1122 : m == w ? 1109 : m == (s - 1.0) * A ? 1093 : 1125;
+  }
+  if (k == 3) {
+    float bot = q.y - uShellQ.x, m = min(min((uShellBeam.y - s) * A, bot), min(top, fz));
+    return m == top ? 1122 : m == fz ? 1124 : m == bot ? wall + 16 : wall + 32;
+  }
+  int i = (k - 2) >> 2;
+  float out_ = shellBow(i, q.y) + uShellColS[i].w - s;
+  return out_ * A < 0.01 ? wall + 32 : (top < 0.01 ? 1122 : wall + 16);
+}
+// 光線が距離 t より手前で壁・天井に当たれば、その面の番号と距離にする
+float shellExit(vec3 o, vec3 d, float t, inout int face) {
+  // 壁：平面の形の式は光線に沿って凸なので、外に出ていれば当たる所は 1 つ。外の側からニュートン法で近づく（行き過ぎない。6 回で 0.1mm 以内）
+  if (shellSe(o.xz) >= 0.0) { face = 1088 + (abs(o.x) <= uShellP.w ? 5 : (o.x > 0.0 ? 0 : 1)); return 1e-5; }
+  float tw = t;
+  // 奥の壁のいちばん奥（x = 0）は外枠の奥の面にちょうど接するので、外枠で止まった点が丸めの誤差で壁の内側に出ることがある（縦の点線が出た）。
+  // 壁の面の上（わずかに内側）も、壁に当たったとして求める（内側から始めても、ニュートン法は先の当たる所へ進む）
+  if (shellSe(o.xz + d.xz * t) > -1e-4) {
+    float n = uShellP.z, n1 = n - 1.0;
+    // 超楕円を囲む楕円（倍率 2^(1/2 − 1/n)）から光線が出る所から始める。外枠の箱の角から始めるより近く、4 回で面から 0.3mm 以内（6 回だった）
+    vec2 ea = uShellP.xy * exp2(0.5 - 1.0 / n), eo = o.xz / ea, ed = d.xz / ea;
+    float qa = dot(ed, ed), qb = dot(eo, ed), qd = qb * qb - qa * (dot(eo, eo) - 1.0);
+    if (qd > 0.0 && qa > 1e-12) tw = min(tw, (-qb + sqrt(qd)) / qa);
+    for (int k = 0; k < 4; k++) {
+      vec2 q = o.xz + d.xz * tw;
+      vec2 r = max(abs(q) / uShellP.xy, vec2(1e-6));
+      vec2 rn1 = vec2(pow(r.x, n1), pow(r.y, n1));
+      float f = dot(rn1, r) - 1.0;
+      float df = n * dot(rn1 / uShellP.xy * sign(q), d.xz);
+      if (df <= 1e-9) break;
+      tw -= f / df;
+    }
+    vec3 p = o + d * tw;
+    t = tw;
+    face = 1088 + (abs(p.x) <= uShellP.w ? 5 : (p.x > 0.0 ? 0 : 1));
+  }
+  // 天井：その点までに天井より上に出ていれば、間で当たる。3 つに分けて最初に上に出る区間を探し、ニュートン法 3 回（はみ出せば半分に）で 5mm 以内
+  vec2 g;
+  vec3 pe = o + d * t;
+  float he = pe.y - shellCeil(pe.xz, g);
+  if (he > 0.0) {
+    float a = 0.0, fa = o.y - shellCeil(o.xz, g), b = t, fb = he;
+    if (fa >= 0.0) { face = 1098; return 1e-5; }
+    for (int k = 1; k < 3; k++) {
+      float tk = t * float(k) / 3.0;
+      vec3 pk = o + d * tk;
+      float fk = pk.y - shellCeil(pk.xz, g);
+      if (fk > 0.0) { b = tk; fb = fk; break; }
+      a = tk; fa = fk;
+    }
+    float tc = a - fa * (b - a) / (fb - fa);
+    for (int k = 0; k < 3; k++) {
+      vec3 pm = o + d * tc;
+      float fm = pm.y - shellCeil(pm.xz, g);
+      float df = d.y - dot(g, d.xz);
+      if (fm > 0.0) b = tc; else a = tc;
+      float tn = tc - fm / df;
+      tc = abs(df) > 1e-9 && tn >= a && tn <= b ? tn : 0.5 * (a + b);
+    }
+    t = tc;
+    face = 1098;
+  }
+  return t;
+}
+// #end
 
 // 部屋の内側から出る点（光線が最初に当たる面）。面：0 = +x, 1 = -x, 2 = +y（天井）, 3 = -y（床）, 4 = +z（手前）, 5 = -z（奥・スクリーン）。
 // 読み込んだ部屋の形のときは、その面（部屋の中の物は 8 + 向き）。形の面がない所（開いた手前など）は、外枠の直方体の面
@@ -278,10 +748,27 @@ float exitRoom(vec3 o, vec3 d, out int face) {
   if (t.x <= t.y && t.x <= t.z) { face = dd.x > 0.0 ? 0 : 1; tb = t.x; }
   else if (t.y <= t.z) { face = dd.y > 0.0 ? 2 : 3; tb = t.y; }
   else { face = dd.z > 0.0 ? 4 : 5; tb = t.z; }
+  // #shapes
+  if (uFilletCount + uFrameOn > 0.5) tb = analyticExit(o, d, tb, face);
+  // #end
+  // #shell
+  tb = shellExit(o, d, tb, face);
+  // #end
   return uPrimCount > 0.5 ? meshExit(o, d, tb, face) : tb;
 }
-// 面の向き（部屋の中の物 8〜13 は、向きの番号 0〜5 に）
-int dirOf(int face) { return face >= 8 ? face - 8 : face; }
+// exitRoom に、曲面の部屋の部材の立体（天井の板・奥の壁の厚み、柱・梁の側面）を足したもの。
+// 立体を確かめる式は長く、exitRoom は呼ぶ所ごとにシェーダーの中に展開されるので、全部で使うと WebGL2 でシェーダーが大きくなりすぎて GPU が止まる。
+// そこで、見え方に効く所だけで使う：カメラから見える面（primaryHit）と、日差しが届くか（seesOutside）。照り返しの光線などは、部材を内側の面の厚みのない形で扱う
+float exitRoomSolid(vec3 o, vec3 d, out int face) {
+  float t = exitRoom(o, d, face);
+  // #shell
+  if (face >= 1088 && face < 1104) t = shellSolid(o, d, t, face);
+  // #end
+  return t;
+}
+// 面の向き（部屋の中の物 8〜13、向きを面ごとに持つ面 16 + 8i + 向き、式で描く丸み 1024〜 は、いちばん近い向きの番号 0〜5 に）。
+// どの面の番号も、8 で割った余りが向きの番号
+int dirOf(int face) { return face & 7; }
 
 // 面の平面（面の外側まで広げたもの）との交点までの距離
 float planeT(int face, vec3 o, vec3 d) {
@@ -303,14 +790,61 @@ vec2 faceUV(int face, vec3 p) {
   return vec2(q.x, q.y);
 }
 
-vec3 inwardNormal(int face) {
-  face = dirOf(face);
+vec3 axisNormal(int face) {
   if (face == 0) return vec3(-1.0, 0.0, 0.0);
   if (face == 1) return vec3(1.0, 0.0, 0.0);
   if (face == 2) return vec3(0.0, -1.0, 0.0);
   if (face == 3) return vec3(0.0, 1.0, 0.0);
   if (face == 4) return vec3(0.0, 0.0, -1.0);
   return vec3(0.0, 0.0, 1.0);
+}
+// 面の点 p での、部屋の内側を向く向き。向きを面ごとに持つ面（16 + i）は、斜めの面なら 2 辺の外積、丸みの面なら丸みの中心から出す（なめらかに変わる）
+vec3 inwardNormal(int face, vec3 p) {
+  // #shell
+  if (face >= 1088) return shellNormal(face, p);
+  // #end
+  // #noshapes
+  return axisNormal(dirOf(face));
+  // #end
+  // #shapes
+  if (face < 16) return axisNormal(dirOf(face));
+  if (face >= 1024) {
+    if (face >= 1064) {
+      // 開口の内側：角の丸みなら中心へ、まっすぐな縁なら開口の中へ向く
+      vec2 q = vec2(dot(p, uFrameU), dot(p, uFrameV));
+      vec2 c; float r;
+      vec2 n2;
+      if (rrCorner(q, c, r)) n2 = normalize(c - q);
+      else {
+        vec4 R = uFrameRect;
+        vec4 dist = vec4(q.x - R.x, R.y - q.x, q.y - R.z, R.w - q.y);
+        float mn = min(min(dist.x, dist.y), min(dist.z, dist.w));
+        n2 = mn == dist.x ? vec2(1.0, 0.0) : mn == dist.y ? vec2(-1.0, 0.0) : mn == dist.z ? vec2(0.0, 1.0) : vec2(0.0, -1.0);
+      }
+      vec3 n = n2.x * uFrameU + n2.y * uFrameV;
+      return n;
+    }
+    if (face >= 1056) return axisNormal(dirOf(face));
+    // 角の丸み：円柱の軸へ向く
+    int j = (face - 1024) >> 3;
+    vec3 n = uFilletC[j] - p;
+    n -= uFilletA[j] * dot(n, uFilletA[j]);
+    return normalize(n);
+  }
+  int i = (face - 16) >> 3;
+  int code = int(uPrimInfo[i].y + 0.5) >> 1;
+  vec3 an = axisNormal(code & 7);
+  vec3 n = normalize(cross(uPrimU[i], uPrimV[i]));
+  if (dot(n, an) < 0.0) n = -n;
+  int kind = (code >> 3) & 7;
+  if (kind < 2) return n;
+  vec3 r = p - uPrimN[i];
+  if (kind == 2) r.x = 0.0;
+  else if (kind == 3) r.y = 0.0;
+  else if (kind == 4) r.z = 0.0;
+  vec3 c = normalize(r) * ((code >> 6) == 1 ? -1.0 : 1.0);
+  return dot(c, n) > 0.2 ? c : n;
+  // #end
 }
 
 bool inWindow1(int face, vec3 p) {
@@ -327,12 +861,19 @@ bool inWindow2(int face, vec3 p) {
 // ガラスの壁（面ぜんたいが枠なしの一枚ガラス）。光と景色はそのまま通すので、計算の上では面ぜんたいが窓。画面に出す段階で、ガラスの映り込みを足す
 // ガラスの面。窓（穴）の所は窓のまま（天窓のときに天井をガラスにすると、天窓のまわりの天井だけがガラスになる）
 // 壁いっぱいの窓（1 つ目・2 つ目の窓のほかに開ける面）
-bool isOpen(int face) { return (int(uOpenMask + 0.5) & (1 << face)) != 0; }
+// R の部分（式で描く角の丸み 1024 + 8j + 向き）を窓にするときも、穴として扱う
+bool isOpen(int face) { return face < 8 ? (int(uOpenMask + 0.5) & (1 << face)) != 0 : face >= 1024 && face < 1056 && (int(uFilletOpen + 0.5) & (1 << ((face - 1024) >> 3))) != 0; }
 bool isGlass(int face, vec3 p) {
-  return (int(uGlassMask + 0.5) & (1 << face)) != 0 && !isOpen(face) && !inWindow1(face, p) && !inWindow2(face, p);
+  // #shell
+  if (face >= 1088) return (int(uGlassMask + 0.5) & (1 << dirOf(face))) != 0 && shellOpen(face, p);
+  // #end
+  return face < 8 && (int(uGlassMask + 0.5) & (1 << face)) != 0 && !isOpen(face) && !inWindow1(face, p) && !inWindow2(face, p);
 }
 
 bool inWindow(int face, vec3 p) {
+  // #shell
+  if (face >= 1088) return shellOpen(face, p);
+  // #end
   return inWindow1(face, p) || inWindow2(face, p) || isOpen(face) || isGlass(face, p);
 }
 // 光線が抜けた所が、窓の点を選ぶ方法で選ばれうる窓か（1 = 窓、2 = 2 つ目の窓、0 = ガラスの壁だけ：その向きは窓の点を選ぶ方法では選ばれない）
@@ -379,6 +920,7 @@ vec3 glassSunFactor(vec3 p, vec3 l, bool caustic) {
   float t = exitRoom(p, l, f);
   vec3 q = p + l * t;
   if (!isGlass(f, q)) return vec3(1.0);
+  f = dirOf(f); // 曲面の部屋のガラスは、向きの番号の設定を使う
   if (!caustic || uGlassWaveA[f].x < 0.5) return uGlassTintF[f];
   vec2 uv = glassUV(f, q);
   float prism = uGlassWaveB[f].x;
@@ -424,18 +966,39 @@ bool onScreen(int face, vec3 p) {
 
 // 面に貼った画像の色（光を返す割合）。貼っていない面は base。画像は部屋の中から見て正しい向き（上が上）になるように貼る。
 // lod < 0 なら、見ている所からの距離と面の傾きで縮小の段（ミップマップ）を決める（照り返しの計算では大きな値を渡して平均の色を使う）
+// 面がどの STEP の部品のものか（−1 = 部品なし・わからない）
+int partOf(int face) {
+  float t;
+  if (face < 4) t = uPartA[face];
+  else if (face < 8) t = face == 4 ? uPartB.x : uPartB.y;
+  else if (face < 16) t = uPartB.z;
+  else if (face >= 1088) t = 0.0;
+  else if (face >= 1056) t = uPartB.w;
+  else if (face >= 1024) t = uPartF[(face - 1024) >> 3];
+  else { float z = uPrimInfo[(face - 16) >> 3].z; t = z < -0.5 ? -z : 0.0; }
+  return int(t + 0.5) - 1;
+}
 vec3 texAlbedo(int face, vec3 p, vec3 base, float lod) {
   if (uTexOn < 0.5) return base;
-  int g = face >= 8 ? 6 : face;
+  int g = face >= 1088 ? dirOf(face) : face >= 8 ? 6 : face; // 曲面の部屋の壁・天井は、向きの面の画像
+  // STEP の部品ごとの画像があれば、そちらを使う
+  int pt = partOf(face);
+  if (pt >= 0 && uTexA[${TEX_SURFACES.length} + pt].x >= 0.0) g = ${TEX_SURFACES.length} + pt;
   vec3 a = uTexA[g];
   if (a.x < 0.0) return base;
   int d = dirOf(face);
   vec2 uv = d == 0 ? vec2(p.z, -p.y) : d == 1 ? vec2(-p.z, -p.y) : d == 2 ? vec2(-p.x, p.z) : d == 3 ? vec2(p.x, p.z) : d == 4 ? vec2(-p.x, -p.y) : vec2(p.x, -p.y);
+  // 角の丸み（R）は、曲がりに沿って貼る（横は軸の向きの位置、縦は円弧の長さ）。向きの面に写すと、曲がりで画像が伸びるため
+  if (face >= 1024 && face < 1056) {
+    int j = (face - 1024) >> 3;
+    vec3 r = p - uFilletC[j];
+    uv = vec2(dot(p, uFilletA[j]), uFilletR[j].x * atan(dot(r, uFilletD[j]), dot(r, uFilletB[j])));
+  }
   uv *= a.yz;
   if (lod < 0.0) {
     vec3 v = p - uCamPos;
     float dist = max(length(v), 1e-4);
-    float c = max(abs(dot(v / dist, inwardNormal(face))), 0.15);
+    float c = max(abs(dot(v / dist, inwardNormal(face, p))), 0.15);
     lod = log2(max(dist * uPixAngle / c * max(a.y, a.z) * ${TEX_SIZE}.0, 1e-6));
   }
   return min(textureLod(uTexArr, vec3(uv, a.x), lod).rgb * uTexB[g].x, vec3(0.95));
@@ -450,6 +1013,8 @@ vec3 albedo(int face, vec3 p) { return albedoLod(face, p, -1.0); }
 
 // 画面に出す段階（見える空）だけ true。「選んだ色のまま」のときは、見える空だけ uViewSky*（部屋を照らす空の光は uSky* のまま）
 bool gView = false;
+// カメラの光線が、部屋の外から部材の外側の面に当たったとき true（その所の日差しは、部材どうしの影を数えずに当てる）
+bool gExterior = false;
 vec3 skyRadiance(vec3 d) {
   float t = sqrt(max(d.y, 0.0));
   if (gView) return mix(uViewSkyBottom, uViewSkyTop, t);
@@ -482,10 +1047,39 @@ float cloudDensity(vec2 xz, int octaves) {
 }
 // 日差しが雲を通り抜ける割合。点 p から太陽の向きへ進んで雲の高さに届いた所の濃さで決める
 // （雲の影の縁は数十〜数百 m の幅でぼけるので、細かい層は省いて 3 層で求める）
-float cloudTrans(vec3 p) {
+// ---- I：光のカーテン（雲のすき間から差す日差しの筋）----
+// 点 p に届く日差しの割合。日差しの向きに部屋の上（天井 + 20m）までさかのぼった所で、雲のすき間の模様を読む（筋は太陽の向きに平行）。
+// すき間は、太陽の方位に垂直な向きに細長く伸ばす（カーテンらしく見える）。部屋の中（と床の下の水盤）だけに掛け、窓の外の海などには掛けない
+// 点 p から日差しの向きに空の面までさかのぼった位置（m）。雲はゆっくり横（太陽の方位に垂直な向き）へ流れるので、流れた分を引く
+// 光の出どころを真上の別の光にしたときは、筋は真下へ降り、すき間を伸ばす向きはパネルの「カーテンの向き」。日差し（太陽・月）は I の影響を受けない
+bool curtAbove() { return uCurtSrc.x > 0.5; }
+vec3 curtL() { return curtAbove() ? vec3(0.0, 1.0, 0.0) : uSunDir; }
+vec2 curtAz() { return curtAbove() ? uCurtSrc.zw : normalize(uSunDir.xz + vec2(1e-5, 0.0)); }
+vec2 curtainPlane(vec3 p) {
+  vec3 L = curtL();
+  vec2 az = curtAz();
+  vec2 q = p.xz + L.xz * ((uRoomMax.y + 20.0 - p.y) / max(L.y, 0.02));
+  return q - vec2(-az.y, az.x) * (1.5 * uCurtLook.w * uCurtShape.x * uCurtShape.y);
+}
+float curtainMask(vec3 p) {
+  if (uCurtOn < 0.5 || (!curtAbove() && uSunDir.y <= 0.02)) return 1.0;
+  if (p.x < uRoomMin.x - 0.1 || p.x > uRoomMax.x + 0.1 || p.z < uRoomMin.z - 0.1 || p.z > uRoomMax.z + 0.1 || p.y > uRoomMax.y + 0.1 || p.y < uRoomMin.y - 3.0) return 1.0;
+  vec2 q = curtainPlane(p);
+  vec2 az = curtAz();
+  vec2 uv = vec2(dot(q, vec2(-az.y, az.x)) / uCurtShape.y, dot(q, az)) / uCurtShape.x;
+  float t = uCurtLook.w;
+  float n = snoise(vec3(uv, t));
+  return mix(uCurtLook.z, 1.0, smoothstep(uCurtShape.z - uCurtShape.w, uCurtShape.z + uCurtShape.w, n));
+}
+// 点 p に届く日差しの、雲を通り抜ける割合（I の光のカーテンを除く）
+float cloudOnly(vec3 p) {
   if (uCloudOn == 0 || uCloudShadow == 0 || uSunDir.y <= 0.0) return 1.0;
   float t = (uCloudY - p.y) / max(uSunDir.y, 0.02);
   return 1.0 - uCloudOpacity * cloudDensity(p.xz + uSunDir.xz * t, 3);
+}
+// 点 p（面の上）に届く日差しの、雲と I の光のカーテンを通り抜ける割合。H 主体で融合するときは、面にカーテンの影を出さない
+float cloudTrans(vec3 p) {
+  return (uCurtFuse > 1.5 || curtAbove() ? 1.0 : curtainMask(p)) * cloudOnly(p);
 }
 // 海・水盤に映るきらめきに掛ける、雲の通り抜け（uGlintCloud で弱め方を変える。0 で雲があっても弱めない）
 float glintTrans(vec3 p) { return mix(1.0, cloudTrans(p), uGlintCloud); }
@@ -599,6 +1193,96 @@ vec3 moonDisk(vec3 o, vec3 d) {
   return uMoonDiskL * (edge * mix(0.002, tex, lit) * cloudTrans(o));
 }
 
+// 星空（夜）。窓・ガラス越しに見える空に星を描く（部屋を照らす光には入れない）。
+// 向き d を赤道座標にして天球を立方体の 6 面に分け、区切りごとに星を 1 つ置く。星は 1 画素ほどのぼけた点。
+//   本物の星の並び（uStarC.x = 1）：星空の画像の星の表（1 面 SKY_N × SKY_N）を、光線の向きの区切りとまわり 3 つだけ読む。
+//     星座の線・天の川は、同じ画像の赤経・赤緯の地図を 1 回読む
+//   計算で作った星：1 面を uStars.y × uStars.y に区切り、でたらめな位置・明るさ・色の星（本物の並びのときは暗い星として足す）
+// 地平線の近くは暗く、雲がかかると隠れる
+const int SKY_N = 128;
+const int SKY_WI = 2048;
+const float SKY_W = 2048.0;
+const float SKY_MAP_H = 1024.0;
+const float SKY_H = 1072.0;
+uint starMix(uint v) {
+  uint s = v * 747796405u + 2891336453u;
+  uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return (w >> 22u) ^ w;
+}
+// 星の色：色指数 B−V（−0.3 で青白、0.6 で白、1.5 で橙）
+vec3 starColor(float bv) {
+  return bv < 0.6 ? mix(vec3(0.72, 0.82, 1.0), vec3(1.0, 0.97, 0.92), clamp((bv + 0.3) / 0.9, 0.0, 1.0))
+                  : mix(vec3(1.0, 0.97, 0.92), vec3(1.0, 0.72, 0.48), clamp((bv - 0.6) / 1.0, 0.0, 1.0));
+}
+// 本物の星 1 つ（区切り c の星。なければ 0）
+vec3 catalogStar(ivec2 c, int face, vec2 g, float ang, float sz) {
+  if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, ivec2(SKY_N)))) return vec3(0.0);
+  int i = (face * SKY_N + c.y) * SKY_N + c.x;
+  vec4 t = texelFetch(uSkyTex, ivec2(i % SKY_WI, int(SKY_MAP_H) + i / SKY_WI), 0);
+  if (t.z <= 0.0) return vec3(0.0);
+  vec2 q = (g - vec2(c) - 0.5 - t.xy) * ang;
+  float spot = exp(-dot(q, q) / (sz * sz));
+  float r = float(starMix(uint(i)) & 65535u) / 65535.0;
+  float tw = max(0.0, 1.0 + uStars.z * sin(uStars.w * (5.0 + 9.0 * r) + 40.0 * r));
+  return starColor(t.w) * (t.z * spot * tw);
+}
+vec3 starField(vec3 o, vec3 d) {
+  if (uStars.x <= 0.0 || d.y <= 0.0) return vec3(0.0);
+  vec3 e = vec3(dot(d, uStarX), dot(d, uStarY), dot(d, uStarZ));
+  vec3 a = abs(e);
+  vec2 uv; uint face;
+  if (a.x >= a.y && a.x >= a.z) { uv = e.yz / a.x; face = e.x > 0.0 ? 0u : 1u; }
+  else if (a.y >= a.z) { uv = e.xz / a.y; face = e.y > 0.0 ? 2u : 3u; }
+  else { uv = e.xy / a.z; face = e.z > 0.0 ? 4u : 5u; }
+  float sz = max(uPixAngle, 2e-4) * 0.75;
+  float tw = 1.5 - d.y; // またたきは地平線の近くほど強い
+  vec3 sum = vec3(0.0);
+  // 計算で作った星
+  if (uStarC.w > 0.0) {
+    float N = uStars.y;
+    vec2 g = (uv * 0.5 + 0.5) * N;
+    vec2 c = min(floor(g), vec2(N - 1.0));
+    uint h = starMix(uint(c.x) + 4096u * (uint(c.y) + 4096u * face));
+    uint h2 = starMix(h);
+    uint h3 = starMix(h2);
+    vec2 sp = 0.2 + 0.6 * vec2(float(h & 65535u), float(h >> 16u)) / 65535.0; // 区切りの中の星の位置
+    float r1 = float(h2 & 65535u) / 65535.0;
+    float r2 = float(h2 >> 16u) / 65535.0;
+    float r3 = float(h3 & 65535u) / 65535.0;
+    float ang = 2.0 / (N * (1.0 + dot(uv, uv))); // 区切り 1 つの見込む角度（ラジアン、おおよそ）
+    vec2 q = (g - c - sp) * ang;
+    float spot = exp(-dot(q, q) / (sz * sz));
+    float b = pow(r1, 16.0); // 明るさ：ほとんどは暗く、明るい星は少ない
+    b *= max(0.0, 1.0 + uStars.z * tw * sin(uStars.w * (5.0 + 9.0 * r2) + 40.0 * r3));
+    vec3 col = mix(vec3(1.0, 0.82, 0.66), vec3(0.78, 0.87, 1.0), r2); // 星の色（赤みから青白まで）
+    sum += col * (uStarC.w * b * spot);
+  }
+  if (uStarC.x > 0.0) {
+    // 本物の星：光線の向きの区切りと、いちばん近い角の側の 3 つ（区切りの境の星が欠けないように）
+    float N = float(SKY_N);
+    vec2 g = (uv * 0.5 + 0.5) * N;
+    ivec2 c = ivec2(min(floor(g), vec2(N - 1.0)));
+    ivec2 s = ivec2(lessThan(g - vec2(c), vec2(0.5))) * -2 + 1;
+    float ang = 2.0 / (N * (1.0 + dot(uv, uv)));
+    int f = int(face);
+    vec3 st = catalogStar(c, f, g, ang, sz) + catalogStar(c + ivec2(s.x, 0), f, g, ang, sz)
+      + catalogStar(c + ivec2(0, s.y), f, g, ang, sz) + catalogStar(c + s, f, g, ang, sz);
+    sum += st * mix(1.0, tw, 0.5);
+    // 星座の線・天の川：赤経・赤緯の地図を読む
+    if (uStarC.y > 0.0 || uStarC.z > 0.0) {
+      float ra = atan(e.y, e.x) * (0.5 / PI);
+      float dec = asin(clamp(e.z, -1.0, 1.0)) / PI + 0.5;
+      vec2 t = vec2(clamp(fract(ra) * SKY_W, 0.5, SKY_W - 0.5) / SKY_W, clamp(dec * SKY_MAP_H, 0.5, SKY_MAP_H - 0.5) / SKY_H);
+      vec2 m = textureLod(uSkyTex, t, 0.0).xy;
+      float line = 1.0 - smoothstep(0.6, 1.4, m.y * (PI / 180.0) / max(uPixAngle, 2e-4));
+      sum += vec3(0.45, 0.62, 1.0) * (uStarC.y * 0.05 * line) + vec3(0.86, 0.88, 1.0) * (uStarC.z * 0.06 * m.x);
+    }
+  }
+  return uStarL * sum * (smoothstep(0.0, 0.25, d.y) * cloudTrans(o));
+}
+// 窓から見える夜空の光：月の円盤と星
+vec3 nightLights(vec3 o, vec3 d) { return moonDisk(o, d) + starField(o, d); }
+
 // 窓の外の海：点 o から向き d（下向き）で見た水面の明るさ。空の映り込み・太陽のきらめき・水の色を、反射の割合で混ぜる
 // 海面の太陽のきらめき（マイクロファセット）。n は描いた波の向き、m2 は描ききれない細かい波の傾きの 2 乗平均（粗さ）。
 // 細かい傾きの分布を Beckmann 分布とし、太陽の向き l と視線 v の中間の向き h を向いた細かい面の割合で光らせる。
@@ -685,11 +1369,71 @@ vec3 sunDirAt(vec2 u) {
 
 // その向きへの光線が窓を通って外へ出られるか（出られなければ壁の影）
 bool seesOutside(vec3 p, vec3 l) {
+  // #shell
+  if (gExterior) return true;
+  // #end
   int f;
-  float t = exitRoom(p, l, f);
+  float t = exitRoomSolid(p, l, f);
   return inWindow(f, p + l * t);
 }
+// I を真上の別の光にしたとき：点 p に真上から光が届くか（すり抜けるなら天井・壁があっても届く。窓・ガラスを通る所だけなら、真上に外が見えるか）
+bool curtReach(vec3 p) { return uCurtSrc.y > 0.5 || seesOutside(p, vec3(0.0, 1.0, 0.0)); }
+// I を真上の別の光にしたとき、面の点 p（向き n）が受ける光。カーテンの模様の所だけ明るい（カーテンの外は「カーテンの外に残る日差し」の割合）。H 主体で融合するときは模様を出さない
+vec3 curtainLightBase(vec3 p, vec3 n) {
+  if (uCurtOn < 0.5 || !curtAbove() || n.y <= 0.0) return vec3(0.0);
+  float m = uCurtFuse > 1.5 ? 1.0 : curtainMask(p);
+  if (m <= 0.002 || !curtReach(p)) return vec3(0.0);
+  return uCurtE * (m * n.y);
+}
 
+
+// #shell
+// 曲面の部屋のカメラの光線。カメラが部屋の中にないときは、建物全体を囲む箱に入ってから、部材の中かの値 f で進み（f が面までのおおよその距離なので、その 0.6 倍ずつ）、
+// 部材に当たればその外側の面、開口から部屋の中に入ればそこから今までどおり追う
+bool shellPrimary(vec3 o, vec3 d, out int face, out vec3 p) {
+  gExterior = false;
+  if (!shellInterior(o)) {
+    vec3 dd = safeDir(d);
+    // 建物全体を囲む箱と部屋の箱（床より下の水盤を含む）を合わせた箱
+    vec3 t0 = (min(uShellBoxLo.xyz, uRoomMin) - o) / dd, t1 = (max(uShellBoxHi.xyz, uRoomMax) - o) / dd;
+    vec3 tn = min(t0, t1), tf = max(t0, t1);
+    float t = max(max(max(tn.x, tn.y), tn.z), 0.0), tFar = min(min(tf.x, tf.y), tf.z);
+    // 建物は手前の面（z = 0）より奥にしかないので、手前から見るときは手前の面まで一気に進む（いつものカメラは部屋の手前の外にあり、全部の画素がここを通る）
+    if (o.z > 0.0) {
+      if (d.z >= 0.0) return false;
+      t = max(t, -o.z / d.z + 1e-4); // 手前の面のわずかに奥（部屋の中なら、すぐに部屋の中として追える）
+    }
+    if (t > tFar) return false;
+    // 部屋の箱に入る所。大きく進んで部屋の中を飛び越さないよう（床すれすれに入る光線は、部屋の中を通る区間が短い）、ここで一度止まる
+    vec3 r0 = (uRoomMin - o) / dd, r1 = (uRoomMax - o) / dd;
+    vec3 rn = min(r0, r1), rf = max(r0, r1);
+    float tIn = max(max(rn.x, rn.y), rn.z), tOut = min(min(rf.x, rf.y), rf.z);
+    if (tIn > tOut || tOut < t) tIn = -1.0;
+    bool entered = false;
+    for (int i = 0; i < int(uShellBoxHi.w); i++) {
+      vec3 q = o + d * t;
+      if (shellInterior(q)) { o = q; entered = true; break; }
+      int k;
+      float f = shellSolidF(q, k);
+      if (f > -2e-3) {
+        p = q;
+        face = shellOuterFace(q, k);
+        gExterior = face >= 1120;
+        return true;
+      }
+      float tn = t + max(-f * 0.6, 0.004);
+      t = t < tIn && tn > tIn ? tIn + 1e-4 : tn;
+      if (t > tFar) return false;
+    }
+    if (!entered) return false;
+  }
+  gPrecise = true;
+  float t = exitRoomSolid(o, d, face);
+  gPrecise = false;
+  p = o + d * t;
+  return true;
+}
+// #end
 // 画面の画素（px）を通るカメラの光線が、部屋のどこに当たるか。カメラが部屋の外なら、部屋に入った所から追う
 bool primaryHit(vec2 px, out int face, out vec3 p, out vec3 dir) {
   vec2 ndc = px / uRes * 2.0 - 1.0;
@@ -697,6 +1441,9 @@ bool primaryHit(vec2 px, out int face, out vec3 p, out vec3 dir) {
   vec3 d = normalize((uCamWorld * vec4(v.xyz / v.w, 0.0)).xyz);
   vec3 o = uCamPos;
   dir = d;
+  // #shell
+  return shellPrimary(o, d, face, p);
+  // #end
   bool inside = all(greaterThan(o, uRoomMin)) && all(lessThan(o, uRoomMax));
   if (!inside) {
     vec3 dd = safeDir(d);
@@ -706,7 +1453,7 @@ bool primaryHit(vec2 px, out int face, out vec3 p, out vec3 dir) {
     if (tNear > tFar || tFar < 0.0) return false;
     o += d * (tNear + 1e-3);
   }
-  float t = exitRoom(o, d, face);
+  float t = exitRoomSolid(o, d, face);
   p = o + d * t;
   return true;
 }
@@ -812,7 +1559,8 @@ float blurTap(sampler2D s, vec2 uv) {
     + texture(s, uv + vec2(o.x, -o.y)).r + texture(s, uv + vec2(-o.x, o.y)).r) / 6.0;
 }
 float causticAt(int face, vec3 p) {
-  if (uCausOn == 0 || face >= 8) return 0.0;
+  if (uCausOn == 0 || (face >= 8 && face < 1088) || face >= 1120) return 0.0;
+  face = dirOf(face); // 曲面の部屋の壁・天井は、向きの面の画像に描く
   vec2 uv = faceUV(face, p);
   if (face == 0) return blurTap(uCaus0, uv);
   if (face == 1) return blurTap(uCaus1, uv);
@@ -874,9 +1622,11 @@ void main() {
     tuv = faceUV(3, x);
   } else {
     int f;
-    exitRoom(o, L, f);
-    if (f != uTarget) w = 0.0;
-    float t = clamp(planeT(uTarget, o, L), 0.0, 1e3);
+    float te = exitRoom(o, L, f);
+    // 曲面の部屋の壁・天井（1088〜）は、向きの番号の面の画像に、当たった所を面に写して描く
+    bool shell = f >= 1088 && dirOf(f) == uTarget;
+    if (f != uTarget && !shell) w = 0.0;
+    float t = shell ? te : clamp(planeT(uTarget, o, L), 0.0, 1e3);
     x = o + L * t;
     tuv = faceUV(uTarget, x);
   }
@@ -949,6 +1699,10 @@ float windowPdf(int k, vec3 w, float d2) {
 }
 // 窓の中の点を選んで数える空の光（放射照度。π で割ると、拡散面が返す光になる）
 vec3 skyNee(vec3 p, vec3 n) {
+  // #shell
+  // 曲面の部屋：開口が大きく、形も四角ではないので、窓の点は選ばない（照り返しの光線が開口から出たときだけ数える。windowIndex は 0）
+  return vec3(0.0);
+  // #end
   int k = uWin2On > 0.5 && rnd() < 0.5 ? 2 : 1;
   float r1 = rnd(), r2 = rnd();
   vec3 q = k == 2 ? vec3(mix(uWin2Rect.x, uWin2Rect.y, r1), uRoomMax.y, mix(uWin2Rect.z, uWin2Rect.w, r2)) : windowPoint(r1, r2);
@@ -972,10 +1726,11 @@ vec3 skyBsdf(vec3 n, vec3 d, float t, int k) {
 }
 
 vec3 sunIrradiance(vec3 p, vec3 n) {
-  if (uSunE.x + uSunE.y + uSunE.z <= 0.0) return vec3(0.0);
+  vec3 cl = curtainLightBase(p, n); // I を真上の別の光にしたときの光（照り返しにも入れる。きらめきの網目は省く）
+  if (uSunE.x + uSunE.y + uSunE.z <= 0.0) return cl;
   vec3 l = sunDirAt(vec2(rnd(), rnd()));
   float c = dot(n, l);
-  return c > 0.0 && seesOutside(p, l) ? uSunE * glassSunFactor(p, l, false) * (c * cloudTrans(p)) : vec3(0.0);
+  return cl + (c > 0.0 && seesOutside(p, l) ? uSunE * glassSunFactor(p, l, false) * (c * cloudTrans(p)) : vec3(0.0));
 }
 
 vec3 indirect(vec3 p, vec3 n) {
@@ -990,7 +1745,7 @@ vec3 indirect(vec3 p, vec3 n) {
     if (inWindow(f, q)) { acc += thr * skyBsdf(n, d, t, windowIndex(f, q)); break; } // 窓から外へ出た：空の光の 2 つ目の見本
     if (b >= uBounces) break;
     acc += thr * screenLight(f, q, 5.0); // スクリーンに映した映像の光が、部屋をほんのり照らす（照り返しと同じくぼけた光）
-    vec3 n2 = inwardNormal(f);
+    vec3 n2 = inwardNormal(f, q);
     vec3 a;
     vec3 e;
     q += n2 * EPS;
@@ -1018,7 +1773,7 @@ void main() {
     int f; vec3 p, d;
     vec2 px = gl_FragCoord.xy - 0.5 + vec2(rnd(), rnd());
     if (!primaryHit(px, f, p, d) || inWindow(f, p)) continue; // 窓の外と部屋の外は画面に出す段階で描く
-    vec3 n = inwardNormal(f);
+    vec3 n = inwardNormal(f, p);
     sum += indirect(p + n * EPS, n);
   }
   vec3 col = sum / float(uSpp);
@@ -1033,6 +1788,14 @@ const displayFrag = /* glsl */ `
 ${common}
 ${causticRead}
 uniform sampler2D uAccum;
+uniform sampler2D uCurtTex;  // I：光のカーテンの筋（小さい画像で求めたもの。curtainFrag）
+// 筋の画像を、まわりの画素と混ぜて読む（小さい画像の 1 画素の幅で 4 か所を読み、線形補間と合わせて約 3×3 画素をならす。
+// 点の位置をずらしたざらつきが、引き伸ばすと点の模様に見えるため）
+vec3 curtainBlur(vec2 uv) {
+  vec2 t = 1.0 / vec2(textureSize(uCurtTex, 0));
+  return 0.25 * (texture(uCurtTex, uv + t * vec2(-0.75, -0.75)).rgb + texture(uCurtTex, uv + t * vec2(0.75, -0.75)).rgb
+    + texture(uCurtTex, uv + t * vec2(-0.75, 0.75)).rgb + texture(uCurtTex, uv + t * vec2(0.75, 0.75)).rgb);
+}
 uniform float uExposure;
 uniform float uStride;      // ならす範囲（画素の間隔）。0 ならならさない
 uniform float uSigmaP;      // ならす範囲（部屋の中の距離、m）
@@ -1385,7 +2148,9 @@ vec3 shimSat(vec3 c) {
 // 網目を置く位置。面に置くときは、面の向きに合わせた 2 つの軸（床・天井は左右と奥行き、左右の壁は奥行きと高さ、奥と手前の壁は左右と高さ）
 vec3 shimmer(vec3 p, vec3 n) {
   vec2 q;
-  if (uShimSurface > 0.5) q = abs(n.y) > 0.5 ? p.xz : (abs(n.x) > 0.5 ? p.zy : p.xy);
+  // I と融合するときは、カーテンと同じ空の面に網目を置く（カーテンと一緒に流れ、日差しの向きに写る）
+  if (uCurtFuse > 0.5 && (uSunDir.y > 0.02 || curtAbove())) q = curtainPlane(p);
+  else if (uShimSurface > 0.5) q = abs(n.y) > 0.5 ? p.xz : (abs(n.x) > 0.5 ? p.zy : p.xy);
   else if (windowSd(p, q) > 1e2) return vec3(1.0);
   float t = uShimShape.w, w = uShimShape.y;
   vec2 x = q / uShimShape.x;
@@ -1409,6 +2174,44 @@ vec3 shimmer(vec3 p, vec3 n) {
   film /= max(dot(film, vec3(1.0 / 3.0)), 1e-3);
   vec3 m = (uShimLook.x * uShimBaseCol + uShimLook.y * l * uShimLineCol) * mix(vec3(1.0), film, uShimLook.w * exp(-e / (4.0 * w)));
   return mix(vec3(1.0), m, uShimOn);
+}
+
+// I を真上の別の光にしたとき、画面に見える面が受ける光。H と融合するときは、落ちた所にきらめきの網目を掛ける
+vec3 curtainLight(vec3 p, vec3 n) {
+  vec3 k = curtainLightBase(p, n);
+  return uCurtFuse > 0.5 && k.x + k.y + k.z > 0.0 ? k * shimmer(p, n) : k;
+}
+
+// I：カメラから距離 tmax までの視線（部屋の中の部分）で、空気が散らして目に届く日差し（光のカーテンの筋）。
+// 視線の上の 16 点で、日差しが届くか（窓・ガラスから外が見えるか × カーテンの模様）を調べて足す。点の位置は画素ごとにずらす（縞を出さない）
+vec3 curtainAir(vec3 o, vec3 d, float tmax, vec2 px) {
+  if (uCurtOn < 0.5 || uCurtLook.x <= 0.0 || (!curtAbove() && uSunDir.y <= 0.02)) return vec3(0.0);
+  bool above = curtAbove();
+  vec3 L = curtL();
+  vec3 dd = safeDir(d);
+  vec3 a = (uRoomMin - o) / dd, b = (uRoomMax - o) / dd;
+  float t0 = max(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), 0.0);
+  float t1 = min(min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)), tmax);
+  if (t1 <= t0) return vec3(0.0);
+  float dt = (t1 - t0) / 16.0;
+  float j = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+  float sum = 0.0;
+  vec3 col = vec3(0.0);
+  for (int i = 0; i < 16; i++) {
+    vec3 x = o + d * (t0 + (float(i) + j) * dt);
+    float m = curtainMask(x) * (above ? 1.0 : cloudOnly(x));
+    if (m > 0.002 && (above ? curtReach(x) : seesOutside(x, uSunDir))) {
+      // H と融合するときは、筋の中にも網目の明暗と虹色を通す（床のきらめきの線とつながる光の筋）
+      if (uCurtFuse > 0.5) col += m * shimmer(x, vec3(0.0, 1.0, 0.0));
+      else sum += m;
+    }
+  }
+  // 散らし方（ヘニエイ・グリーンスタイン）：g が大きいほど、太陽の側を見たときに明るい
+  float g = uCurtLook.y, c = dot(d, L);
+  float phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));
+  // 明るさ：日差しが通る道のり 1m あたり、濃さ 1 で日差しの 0.1 倍（どの向きにも同じに散らすときの明るさを 1 とした倍率を掛ける）。
+  // 本物の空気より濃い（演出として筋が見えるように）
+  return (above ? uCurtE : uSunE) * (0.1 * uCurtLook.x * 4.0 * PI * phase * dt) * (col + vec3(sum));
 }
 
 // G：虹のしみ。窓辺の見えない物 i（位置 P）を通った日差しが、日差しの向き d から稜 A のまわりに曲がって進み（向き L）、当たった面にしみを作る。
@@ -1532,7 +2335,7 @@ vec3 smoothedIndirect(vec2 px, int face, vec3 pc) {
 
 // 水面に映った部屋の面の明るさ（照り返しの成分は、その点が画面に映っていればその画素の値を使う）
 vec3 surfaceRadiance(int f, vec3 q, vec3 fallback) {
-  vec3 n = inwardNormal(f);
+  vec3 n = inwardNormal(f, q);
   vec3 a = albedo(f, q);
   vec3 ind = fallback;
   vec4 c = uViewProj * vec4(q, 1.0);
@@ -1540,7 +2343,7 @@ vec3 surfaceRadiance(int f, vec3 q, vec3 fallback) {
     vec2 uv = c.xy / c.w * 0.5 + 0.5;
     if (all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) ind = texture(uAccum, uv).rgb;
   }
-  return a * ind + a / PI * (sunLight(q + n * EPS, n) + uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
+  return a * ind + a / PI * (sunLight(q + n * EPS, n) + curtainLight(q + n * EPS, n) + uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
 }
 
 // 水盤の底に届く日差し。C（プリズムの板）のときは、板で曲がった日差し（水面の揺らぎは省く）
@@ -1591,6 +2394,12 @@ vec3 pitWallSun(vec3 w, vec3 n) {
   return k;
 }
 
+// I を真上の別の光にしたとき、水盤の底 b に届く光（真下へ進む光は水面で曲がらないので、真上の水面の所で模様を読む。水の吸収は呼ぶ側で掛ける）
+vec3 curtainBottom(vec3 b) {
+  if (uCurtOn < 0.5 || !curtAbove()) return vec3(0.0);
+  return curtainLight(vec3(b.x, EPS, b.z), vec3(0.0, 1.0, 0.0)) * ((1.0 - fresnelWater(1.0)) * objShade(b));
+}
+
 // 水盤：水面で反射する光と、屈折して底から戻る光を、反射の割合（フレネル）で混ぜる
 vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
   // 壁の下が開いているときは、つながる面に近いほど窓の外の海と同じ波（WebGL2 の海は正弦波）
@@ -1627,7 +2436,7 @@ vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
       inner = smoothstep(0.0, -0.15, pd); // 日だまりの縁の近くは、光の揺らぎの画像の縁が見えないよう平らな水面の値に
     }
   }
-  vec3 lb = texAlbedo(3, b, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
+  vec3 lb = texAlbedo(3, b, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + curtainBottom(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
   // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
   vec4 pw = poolPitWall(p, rd);
   if (pw.w < tb) {
@@ -1696,36 +2505,37 @@ vec3 subSample(vec2 q, vec3 ind) {
   vec3 col = vec3(0.0);
   if (isGlass(f, p)) {
     // 表面の形：傾きで面の向きを傾け（映り込みがゆがむ）、透けて見える向きを (n−1)·∇h だけ曲げる（外の景色がゆがむ）。虹がオンなら色ごとに曲げ方を変える
+    int gf = dirOf(f); // ガラスの設定は向きの番号ごと（曲面の部屋の開口も）
     vec2 gg; vec3 gH;
-    glassWaves(f, glassUV(f, p), gg, gH);
+    glassWaves(gf, glassUV(gf, p), gg, gH);
     vec3 tu, tv;
-    glassAxes(f, tu, tv);
+    glassAxes(gf, tu, tv);
     vec3 slope = gg.x * tu + gg.y * tv;
-    vec3 gn = normalize(inwardNormal(f) - slope);
+    vec3 gn = normalize(inwardNormal(f, p) - slope);
     float c = clamp(dot(-d, gn), 0.0, 1.0);
     w = glassFresnel(c);
     vec3 lt = outsideRadiance(p, normalize(d + 0.5 * slope));
-    if (uGlassWaveB[f].x > 0.0 && uGlassWaveA[f].x > 0.5) {
-      float dd = 0.012 * uGlassWaveB[f].x * 0.5;
+    if (uGlassWaveB[gf].x > 0.0 && uGlassWaveA[gf].x > 0.5) {
+      float dd = 0.012 * uGlassWaveB[gf].x * 0.5;
       lt = vec3(outsideRadiance(p, normalize(d + (0.5 - dd) * slope)).r, lt.g, outsideRadiance(p, normalize(d + (0.5 + dd) * slope)).b);
     }
-    col += (1.0 - w) * (lt + moonDisk(p, normalize(d + 0.5 * slope))) * glassTint(f, c);
+    col += (1.0 - w) * (lt + nightLights(p, normalize(d + 0.5 * slope))) * glassTint(gf, c);
     vec3 o2 = p + gn * EPS;
     d = reflect(d, gn);
     float t2 = exitRoom(o2, d, f);
     p = o2 + d * t2;
     col += w * spotLamp(o2, d, t2);
-    if (inWindow(f, p)) return col + w * (outsideRadiance(p, d) + moonDisk(p, d) + uSunE * (sunLobe(d) * cloudTrans(p)));
+    if (inWindow(f, p)) return col + w * (outsideRadiance(p, d) + nightLights(p, d) + uSunE * (sunLobe(d) * cloudTrans(p)));
     // 映った所の照り返しは、その所が画面に映っていればその画素の値を使う
     vec4 cc = uViewProj * vec4(p, 1.0);
     vec2 uv = cc.xy / max(cc.w, 1e-6) * 0.5 + 0.5;
     if (cc.w > 0.0 && all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) ind2 = texture(uAccum, uv).rgb;
   }
-  if (inWindow(f, p)) return col + outsideRadiance(p, d) + moonDisk(p, d);
+  if (inWindow(f, p)) return col + outsideRadiance(p, d) + nightLights(p, d);
   if (uPoolOn == 1 && f == 3) return col + w * poolRadiance(p, d, ind2);
-  vec3 n = inwardNormal(f);
+  vec3 n = inwardNormal(f, p);
   vec3 a = albedo(f, p);
-  return col + w * (a * ind2 + a / PI * (sunLight(p + n * EPS, n) + uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
+  return col + w * (a * ind2 + a / PI * (sunLight(p + n * EPS, n) + curtainLight(p + n * EPS, n) + uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
 }
 
 void main() {
@@ -1747,10 +2557,25 @@ void main() {
     if (!isBad(c)) { col += c; good += 1.0; }
   }
   col *= 4.0 / max(good, 1.0);
+  if (uCurtOn > 0.5 && uCurtLook.x > 0.0) col += curtainBlur(px / uRes); // I：光のカーテンの筋（小さい画像をぼかして引き伸ばす）
   col = max(col, vec3(0.0)) * (0.25 * uExposure); // プリズムで白を減らした所が負にならないように
   col = toSrgb(aces(col));
   float nz = fract(sin(dot(px, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
   fragColor = vec4(col + nz / 255.0, 1.0);
+}
+`;
+
+// I：光のカーテンの筋だけを、画面の縦横 1/uCurtDiv の小さい画像で求める（筋はぼんやりした光なので、小さく求めて引き伸ばしても見え方はほぼ変わらない）。
+// 画面に出す段階（displayFrag）の関数をそのまま使い、main だけを差し替える
+const curtainFrag = displayFrag.slice(0, displayFrag.indexOf('void main() {')) + /* glsl */ `
+uniform float uCurtDiv;
+void main() {
+  // 小さい画像の画素の真ん中に当たる、画面の画素の位置
+  vec2 px = gl_FragCoord.xy * uCurtDiv;
+  gView = true;
+  int fc; vec3 pc, dc;
+  bool hit = primaryHit(px, fc, pc, dc);
+  fragColor = vec4(curtainAir(uCamPos, dc, hit ? distance(uCamPos, pc) : 1e3, gl_FragCoord.xy), 1.0);
 }
 `;
 
@@ -1909,6 +2734,9 @@ export class GlRoomRenderer implements RoomRenderer {
   readonly canvas: HTMLCanvasElement;
   private readonly renderer: THREE.WebGLRenderer;
   private readT: THREE.WebGLRenderTarget;
+  /** I：光のカーテンの筋（画面の縦横 1/CURTAIN_DIV） */
+  private readonly curtainTarget: THREE.WebGLRenderTarget;
+  private readonly curtainMat: THREE.ShaderMaterial;
   private writeT: THREE.WebGLRenderTarget;
   private readonly causticTargets = new Map<number, THREE.WebGLRenderTarget>();
   private readonly traceMat: THREE.ShaderMaterial;
@@ -1926,6 +2754,8 @@ export class GlRoomRenderer implements RoomRenderer {
   private readonly core: RoomCore;
   /** 面に貼る画像の束（どの材質からも同じ物を参照する）と、送った画像の組 */
   private readonly texArr: { value: THREE.DataArrayTexture } = { value: new THREE.DataArrayTexture(new Uint8Array(4), 1, 1, 1) };
+  /** 星空の画像（要るようになってから作る。それまでは 1 画素の仮の画像） */
+  private readonly skyTex: { value: THREE.DataTexture } = { value: new THREE.DataTexture(new Uint16Array(4), 1, 1, THREE.RGBAFormat, THREE.HalfFloatType) };
   private texKey = '';
   /** 水盤の魚・植物：それだけを描いた画像（光と道のり・色）、影の画像、モデルの形と色の画像（モデルの id ごと） */
   private readonly fishTarget: THREE.WebGLRenderTarget;
@@ -1953,6 +2783,7 @@ export class GlRoomRenderer implements RoomRenderer {
     });
     this.readT = makeTarget();
     this.writeT = makeTarget();
+    this.curtainTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
 
     // 光の揺らぎの画像（面ごと）
     for (const face of CAUSTIC_FACES) {
@@ -1972,7 +2803,7 @@ export class GlRoomRenderer implements RoomRenderer {
     this.fishShadowTarget = new THREE.WebGLRenderTarget(FISH_SHADOW_SIZE, FISH_SHADOW_SIZE, { format: THREE.RedFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
 
     // 値はすべて core の同じ物を参照する（core が書き換えれば、そのまま描く値になる）
-    const shared = { ...core.shared, uScreenTex: { value: this.screenTarget.texture }, uTexArr: this.texArr };
+    const shared = { ...core.shared, uScreenTex: { value: this.screenTarget.texture }, uTexArr: this.texArr, uSkyTex: this.skyTex };
     const causticUniforms = {
       uCausOn: core.causOn,
       uCaus0: { value: causTex(0) },
@@ -1983,14 +2814,17 @@ export class GlRoomRenderer implements RoomRenderer {
       uCausB: { value: causTex(6) },
     };
     const material = (vertexShader: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial =>
-      new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader, fragmentShader, depthTest: false, depthWrite: false, uniforms });
+      new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell), depthTest: false, depthWrite: false, uniforms });
     this.traceMat = material(vert, traceFrag, { ...shared, ...causticUniforms, uPrev: { value: this.readT.texture }, ...core.trace });
     this.displayMat = material(vert, displayFrag, {
       ...shared, ...causticUniforms, uAccum: { value: this.readT.texture }, ...core.display,
       uObjTex: { value: this.fishTarget.textures[0] }, uObjAlb: { value: this.fishTarget.textures[1] }, uObjShadow: { value: this.fishShadowTarget.texture },
+      uCurtTex: { value: this.curtainTarget.texture },
     });
+    // 光のカーテンの段は、画面に出す段階と同じ値を使う（自分が書く画像は読まない）
+    this.curtainMat = material(vert, curtainFrag, { ...this.displayMat.uniforms, uCurtTex: { value: null } });
     const raw = (vertexShader: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): THREE.RawShaderMaterial =>
-      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader, fragmentShader, uniforms, side: THREE.DoubleSide });
+      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell), uniforms, side: THREE.DoubleSide });
     // 描く物ごとの値（描く前に書き換える。両方の材質で同じ物を参照する）
     const obj = { uObjModel: { value: new THREE.Matrix4() }, uObjKind: { value: 0 }, uObjSpec: { value: 0 }, uObjTwo: { value: 0 } };
     this.fishMat = raw(fishVert, fishFrag, { ...shared, ...obj, uViewProj: core.display.uViewProj, uFishColor: { value: null } });
@@ -2041,11 +2875,21 @@ export class GlRoomRenderer implements RoomRenderer {
     this.readT.setSize(w, h);
     this.writeT.setSize(w, h);
     this.fishTarget.setSize(w, h);
+    this.curtainTarget.setSize(Math.max(1, Math.ceil(w / CURTAIN_DIV)), Math.max(1, Math.ceil(h / CURTAIN_DIV)));
   }
 
   render(frame: RoomFrame): void {
     const renderer = this.renderer;
     if (this.core.textures.key !== this.texKey) this.uploadTextures();
+    if (this.core.skyWanted && !this.core.skyReady) {
+      const t = new THREE.DataTexture(skyData(), SKY_W, SKY_H, THREE.RGBAFormat, THREE.HalfFloatType);
+      t.minFilter = THREE.LinearFilter;
+      t.magFilter = THREE.LinearFilter;
+      t.needsUpdate = true;
+      this.skyTex.value.dispose();
+      this.skyTex.value = t;
+      this.core.skyReady = true;
+    }
     if (frame.screen) this.renderScreenImage(frame.screen);
 
     // 段階 0：水面の光の揺らぎ
@@ -2078,6 +2922,15 @@ export class GlRoomRenderer implements RoomRenderer {
     }
 
     if (this.core.shared.uObjOn.value) this.renderObjects();
+
+    // 光のカーテンの筋を、小さい画像で求める（出すときだけ）
+    const sh = this.core.shared;
+    if (sh.uCurtOn.value > 0.5 && sh.uCurtLook.value.x > 0) {
+      this.curtainMat.uniforms['uAccum']!.value = this.readT.texture;
+      this.quad.material = this.curtainMat;
+      renderer.setRenderTarget(this.curtainTarget);
+      renderer.render(this.quadScene, this.quadCam);
+    }
 
     // 段階 2：画面に出す
     this.displayMat.uniforms['uAccum']!.value = this.readT.texture;
@@ -2188,8 +3041,11 @@ export class GlRoomRenderer implements RoomRenderer {
     for (const parts of this.modelGeo.values()) for (const g of parts) { g.geo.dispose(); g.tex.dispose(); }
     this.readT.dispose();
     this.writeT.dispose();
+    this.curtainTarget.dispose();
+    this.curtainMat.dispose();
     for (const rt of this.causticTargets.values()) rt.dispose();
     this.screenTarget.dispose();
+    this.skyTex.value.dispose();
     this.texArr.value.dispose();
     this.screenScene?.inst.dispose();
     this.screenScene?.gl.dispose();

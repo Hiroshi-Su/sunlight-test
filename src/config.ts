@@ -53,7 +53,12 @@ export interface AppConfig {
   /** 読み込みの直後、「応答なし」で復帰処理に入らず待つ秒数（初回のシェーダーの組み立てが長いため） */
   startupGraceSec: number;
   logDir: string;
+  /** 気象データをどこから取るか。none = 取りに行かない（作った天気だけ）、met = MET Norway の予報（docs/met-norway.md。使う前に規約を受け入れる） */
+  weatherSource: WeatherSource;
 }
+
+export const WEATHER_SOURCES = ['none', 'met'] as const;
+export type WeatherSource = (typeof WEATHER_SOURCES)[number];
 
 /** startupGraceSec を省いたときの値。Windows の WebGPU で room モードを初めて開くと、組み立てに約 40 秒かかった（docs/windows-check.md） */
 export const DEFAULT_STARTUP_GRACE_SEC = 180;
@@ -246,6 +251,8 @@ export function parseAppConfig(raw: unknown, file = 'config/app.json'): AppConfi
     // 古い app.json（この項目がない）でも動くよう、省いたときは既定にする
     startupGraceSec: o['startupGraceSec'] === undefined ? DEFAULT_STARTUP_GRACE_SEC : c.num(o, 'startupGraceSec', '(root)', 10),
     logDir: c.str(o, 'logDir', '(root)'),
+    // 省いたときは取りに行かない（規約を受け入れるまでは none のまま）
+    weatherSource: o['weatherSource'] === undefined ? 'none' : c.oneOf(o, 'weatherSource', '(root)', WEATHER_SOURCES),
   };
   if (c.problems.length) throw new ConfigError(file, c.problems);
   return cfg;
