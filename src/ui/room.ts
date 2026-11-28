@@ -1,11 +1,12 @@
 // room モードの UI：時刻操作・窓の位置と大きさの切り替えパネルと、太陽・lit の状態表示
 import type { MoonPosition } from '../moon.ts';
 import GUI from 'lil-gui';
+import { wrapText } from './gui-text.ts';
 import type { Clock } from '../clock.ts';
 import { mountCalibMode } from './calib-mode.ts';
 import { WINDOW_SIDES, WINDOW_SIDE_LABEL, type WindowSide } from '../config.ts';
 import { PALETTE_KELVIN_ALTS, PALETTE_SKY_ALTS, type PaletteTable, defaultPalette, kelvinAt, setPalette } from '../palette.ts';
-import { EXHIBIT_SIZE, type GuideOptions, LIGHT_KINDS, type LightKind, MAX_BLOBS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_PRISMS, type MoonSettings, type OrganicLook, PRISM_MOTIONS, PRISM_PATTERNS, type Openings, WINDOW_TOPS, type WindowTop, ROUND_OPENS, GLASS_FACES, GLASS_KINDS, GLASS_SURFACES, type GlassFace, TEX_SURFACES, type TexSurface, type SurfaceTexture, MAX_TEX_PARTS, type GlassKind, type GlassSpec, type GlassSurface, LIGHTHOUSE_DEFAULTS, LIGHTHOUSE_MODES, STAR_DEFAULTS, starWeight, SKY_LOOKS, type SkyLook, SEA_HORIZONS, type SeaHorizon, POOL_SEAS, type PoolSea, PERF_DEFAULTS, type PerfSettings, type LighthouseMode, lighthouseWeight, MOON_MODES, MOON_PHASE_PREVIEWS, SEA_WAVES, type SeaWaves, SHIMMER_ANCHORS, SHIMMER_COLOR_MODES, CURTAIN_FUSES, CURTAIN_SOURCES, type PrismMotion, type PrismPattern, type PrismSettings, SPOT_MODES, TRAIL_COLOR_MODES, type TrailSettings, type RoomGeometry, type RoomOutput, type RoomRenderSettings, type RoomResolution, type SpotLight, type SpotMode, type SpotSettings, type ViewCalibration, type WindowGeometry, type RoomView, defaultCalibration } from '../room/scene.ts';
+import { EXHIBIT_SIZE, type GuideOptions, LIGHT_KINDS, type LightKind, MAX_BLOBS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_PRISMS, type MoonSettings, type OrganicLook, PRISM_MOTIONS, PRISM_PATTERNS, type Openings, WINDOW_TOPS, type WindowTop, ROUND_OPENS, GLASS_FACES, GLASS_KINDS, GLASS_SURFACES, type GlassFace, TEX_SURFACES, type TexSurface, type SurfaceTexture, MAX_TEX_PARTS, CLOUD_METHODS, type CloudMethod, type GlassKind, type GlassSpec, type GlassSurface, LIGHTHOUSE_DEFAULTS, LIGHTHOUSE_MODES, STAR_DEFAULTS, starWeight, SKY_LOOKS, type SkyLook, SEA_HORIZONS, type SeaHorizon, POOL_SEAS, type PoolSea, PERF_DEFAULTS, type PerfSettings, type LighthouseMode, lighthouseWeight, MOON_MODES, MOON_PHASE_PREVIEWS, SEA_WAVES, type SeaWaves, SHIMMER_ANCHORS, SHIMMER_COLOR_MODES, CURTAIN_FUSES, CURTAIN_SOURCES, CURTAIN_SHAPES, type PrismMotion, type PrismPattern, type PrismSettings, SPOT_MODES, TRAIL_COLOR_MODES, type TrailSettings, type RoomGeometry, type RoomOutput, type RoomRenderSettings, type RoomResolution, type SpotLight, type SpotMode, type SpotSettings, type ViewCalibration, type WindowGeometry, type RoomView, defaultCalibration } from '../room/scene.ts';
 import { SCENES, findScene } from '../scenes/index.ts';
 import type { SceneDef } from '../scenes/types.ts';
 import type { SolarState } from '../solar.ts';
@@ -81,7 +82,7 @@ export const PRISM_DEFAULTS: PrismSettings = {
     lineColor: '#ffffff', baseColor: '#ffffff', saturation: 1,
   },
   beams: { count: 8, strength: 2.5, widthM: 0.3, blur: 0.06, deviationDeg: 10, dispersionDeg: 8, ridgeAngleDeg: 0 },
-  curtain: { on: false, amount: 0.35, sizeM: 1.2, stretch: 3, soft: 0.35, shade: 0.05, speed: 0.05, air: 2.5, forward: 0.5, fuse: 'off', source: 'sun', aboveStrength: 0.12, aboveColor: '#fff6e8', aboveAngleDeg: 0, aboveThrough: true },
+  curtain: { on: false, amount: 0.35, sizeM: 1.2, stretch: 3, soft: 0.35, shade: 0.05, speed: 0.05, air: 2.5, forward: 0.5, fuse: 'off', source: 'sun', aboveStrength: 0.12, aboveColor: '#fff6e8', aboveAngleDeg: 0, aboveThrough: true, aboveShape: 'shimmer', swayM: 0.35, swaySpeed: 0.5, topM: 0 },
 };
 const PRISM_PATTERN_LABEL: Record<PrismPattern, string> = {
   streaks: 'A：日だまりの中に虹の筋（演出寄り）',
@@ -130,6 +131,8 @@ export interface RoomUiHooks {
   onGuides(g: GuideOptions): void;
   /** 部屋の設定を保存する（config/room.json） */
   save(file: RoomSettingsFile): Promise<void>;
+  /** 窓越しに見える空の雲の描き方を変えたとき（シェーダーを作り直すので、部屋を作り直す） */
+  onCloudMethod?(): void;
   /** 今のマウスで動かした視点（保存に入れる。部屋がまだないときは undefined） */
   currentView?(): RoomView | undefined;
   /** 「会場の値を入れる」で入れる値（非公開の会場のデータがあるときだけ。src/main.ts） */
@@ -220,7 +223,7 @@ export function mountRoomUi(
     return saveState.text;
   };
   gui.add({ run: doSave }, 'run').name('今の設定を既定にする（視点も保存。config/room.json）');
-  gui.add(saveState, 'text').name('保存').disable().listen();
+  wrapText(gui.add(saveState, 'text').name('保存').disable().listen());
 
   // 窓：左の壁・右の壁（どちらも壁いっぱい）はそれぞれあり・なし、天井はなし・天井いっぱい・天窓（天井の一部）のどれか。いくつでも組み合わせられる。
   // 計算の上では、1 つ目の窓（左 > 右）と天井の窓で表し、残りの壁の窓は面ぜんたいを開ける（core.ts の uOpenMask）。
@@ -275,7 +278,7 @@ export function mountRoomUi(
       showShape();
       roomChanged();
     });
-    fr.add(shapeInfo, 'text').name('形').disable().listen();
+    wrapText(fr.add(shapeInfo, 'text').name('形').disable().listen());
     // STEP を読んだままの面（くぼみ・壁の厚みの外側も）を、光の計算なしで見る別のページ（room-structure.html）
     fr.add({ open: () => window.open(`./room-structure.html?model=${encodeURIComponent(shape.id === 'box' ? '' : shape.id)}`, '_blank') }, 'open').name('部屋の形だけを別のタブで見る');
   }
@@ -316,6 +319,13 @@ export function mountRoomUi(
     location: locState.id,
     roomModel: shape.id,
     clouds: on('clouds', r0.clouds), cloudShadow: on('cloudShadow', r0.cloudShadow),
+    // ?cloudMethod=volume などで、窓越しに見える空の雲の描き方を選んで開く（flat・lit・puffs・volume・volumeMS）
+    cloudMethod: oneOf(q.get('cloudMethod') ?? r0.cloudMethod ?? 'flat', CLOUD_METHODS, 'flat'),
+    // ?cloudPatchy=0.8・?cloudClump=0.8 などで、雲のまだらさ・かたまりを選んで開く（0〜1）
+    ...(q.has('cloudPatchy') ? { cloudPatchy: Math.min(1, Math.max(0, Number(q.get('cloudPatchy')) || 0)) } : {}),
+    ...(q.has('cloudClump') ? { cloudClump: Math.min(1, Math.max(0, Number(q.get('cloudClump')) || 0)) } : {}),
+    // ?cirrusWidth=0.1 などで、高い所の筋雲の筋の太さを選んで開く（0 = 細い・1 = 太い）
+    ...(q.has('cirrusWidth') ? { cloudCirrusWidth: Math.min(1, Math.max(0, Number(q.get('cirrusWidth')) || 0)) } : {}),
     // ?glintCloud=0 で、海・水盤に映るきらめきを雲で弱めない。?glintCloud=0.5 で弱まり方を半分に
     glintCloud: q.has('glintCloud') ? q.get('glintCloud') !== '0' : r0.glintCloud,
     glintCloudK: q.has('glintCloud') && Number(q.get('glintCloud')) > 0 && Number(q.get('glintCloud')) < 1 ? Number(q.get('glintCloud')) : r0.glintCloudK,
@@ -377,6 +387,7 @@ export function mountRoomUi(
         // 前は融合するかを true / false で保存していた（true はカーテン主体）
         fuse: (r0.prism.curtain?.fuse as unknown) === true ? 'curtain' : oneOf(r0.prism.curtain?.fuse ?? 'off', CURTAIN_FUSES, 'off'),
         source: oneOf(r0.prism.curtain?.source ?? 'sun', CURTAIN_SOURCES, 'sun'),
+        aboveShape: oneOf(r0.prism.curtain?.aboveShape ?? 'shimmer', CURTAIN_SHAPES, 'shimmer'),
       },
     },
     // ?trails=1 で光の軌跡を出して開く（既定は出さない）
@@ -438,7 +449,7 @@ export function mountRoomUi(
     const ms = await benchmark();
     bench.text = ms === null ? '' : `1 フレーム ${ms.toFixed(1)} ms（最大 ${Math.floor(1000 / ms)} fps 相当）`;
   } }, 'run').name('重さを測る（60 フレーム）');
-  fv.add(bench, 'text').name('結果').disable().listen();
+  wrapText(fv.add(bench, 'text').name('結果').disable().listen());
   // 軽くする方法を試す（docs/hardware.md 5.7 節）。既定は今までの計算。切り替えて「重さを測る」で比べる
   const fperf = fv.addFolder('軽くする方法を試す');
   fperf.add(settings.perf, 'subsample4').name('1 画素を 4 点に分けて計算する（オフで 1 点）');
@@ -602,7 +613,7 @@ export function mountRoomUi(
     back: '奥の壁（スクリーンの目印の所は除く）', objects: '部屋の中の物（柱・縁など。読み込んだ部屋の形のとき）',
   };
   const texOptions: Record<string, string> = { 'なし': 'none', ...Object.fromEntries(ROOM_TEXTURES.map((t) => [t.id, t.id])) };
-  if (ROOM_TEXTURES.length === 0) ftx.add({ text: 'src/private/textures/ に画像（png・jpg・webp）を置くと選べます' }, 'text').name('画像').disable();
+  if (ROOM_TEXTURES.length === 0) wrapText(ftx.add({ text: 'src/private/textures/ に画像（png・jpg・webp）を置くと選べます' }, 'text').name('画像').disable());
   // 壁 4 面（右・左・手前・奥）にまとめて同じ画像を貼る・外す。面ごとの設定は下の各面で変えられる
   const WALLS = ['right', 'left', 'front', 'back'] as const;
   const wallsAll = { image: WALLS.every((g) => settings.textures[g].image === settings.textures.right.image) ? settings.textures.right.image : 'none' };
@@ -684,7 +695,7 @@ export function mountRoomUi(
   ffish.add({ jump: () => hooks.onFishJump?.() }, 'jump').name('今はねる');
   // 水盤に置く植物（src/private/plants/<名前>/ の glTF。ないときは出ない）。水盤の中なら底、外なら床に置く
   const fplant = fw.addFolder('水盤の植物');
-  if (!PLANT_MODELS.length) fplant.add({ note: 'src/private/plants/<名前>/ に .gltf か .glb を置くと選べる' }, 'note').name('モデルがない').disable();
+  if (!PLANT_MODELS.length) wrapText(fplant.add({ note: 'src/private/plants/<名前>/ に .gltf か .glb を置くと選べる' }, 'note').name('モデルがない').disable());
   settings.plants.forEach((p, i) => {
     const f = fplant.addFolder(`植物 ${i + 1}`);
     f.add(p, 'on').name('置く');
@@ -722,6 +733,27 @@ export function mountRoomUi(
   fc.add(settings, 'glintCloudK', 0, 1, 0.05).name('きらめきを弱める度合い（1 で雲のとおり）');
   fc.add(settings, 'cloudSizeM', 100, 5000, 10).name('雲のかたまりの大きさ（m）');
   fc.add(settings, 'cloudHeightM', 300, 6000, 50).name('雲の高さ（m）');
+  fc.add(settings, 'cloudPatchy', 0, 1, 0.01).name('雲のまだらさ（雲の多い所・晴れ間の多い所。0 で一様）');
+  fc.add(settings, 'cloudClump', 0, 1, 0.01).name('雲のかたまり（1 つずつ分かれた塊。0 で前の模様）');
+  // 窓越しに直接見える空の雲の描き方（照り返し・映り込み・雲の影は、どれでも 2D の軽い計算。docs/clouds.md）
+  const cloudLook = (): void => {
+    const m = settings.cloudMethod;
+    const v = m === 'volume' || m === 'volumeMS';
+    cThick.show(v || m === 'relief'); cSteps.show(v); cDetail.show(v); cCirrus.show(m !== 'flat'); cCirrusW.show(m !== 'flat');
+  };
+  fc.add(settings, 'cloudMethod', {
+    '1：2D の模様（いちばん軽い）': 'flat',
+    '2：2D の雲＋光のふり（もこもこの輪郭・明暗・筋雲）': 'lit',
+    '3：簡単な立体（12 歩）': 'relief',
+    '4：立体（ゲームの作り方。細かい塊）': 'volume',
+    '5：立体＋多重散乱（中まで白い）': 'volumeMS',
+  }).name('雲の描き方（窓越しに見える空）').onChange(() => { cloudLook(); hooks.onCloudMethod?.(); });
+  const cThick = fc.add(settings, 'cloudThickM', 100, 3000, 10).name('雲の層の厚さ（m）');
+  const cSteps = fc.add(settings, 'cloudSteps', 4, 64, 1).name('ボリュームの歩数（多いほど細かく重い）');
+  const cDetail = fc.add(settings, 'cloudDetail', 0, 1, 0.01).name('細かい模様の強さ（縁の崩れ）');
+  const cCirrus = fc.add(settings, 'cloudCirrus', 0, 1, 0.01).name('高い所の筋雲（巻雲）の濃さ');
+  const cCirrusW = fc.add(settings, 'cloudCirrusWidth', 0, 1, 0.01).name('筋雲の筋の太さ（0 で細く薄い）');
+  cloudLook();
   fc.add(settings, 'windMS', 0, 200, 1).name('雲の流れる速さ（m/s）');
   fc.add(settings, 'windFromDeg', 0, 360, 1).name('風が吹いてくる方位（度、北 0・東 90）');
 
@@ -831,6 +863,10 @@ export function mountRoomUi(
     if (curtainParam === 'fuse-h') pr.curtain.fuse = 'shimmer';
   }
   // ?curtainSource=above で、光のカーテンを日差しとは別の、真上から降りる光にする（sun で日差し）
+  // ?curtainTop=12（上端の高さ m）・?curtainSway=0.6（左右の揺れ幅 m）・?curtainShape=noise で、真上の光のカーテンを試す
+  if (q.has('curtainTop')) pr.curtain.topM = Math.max(0, Number(q.get('curtainTop')) || 0);
+  if (q.has('curtainSway')) pr.curtain.swayM = Math.max(0, Number(q.get('curtainSway')) || 0);
+  if (q.has('curtainShape')) pr.curtain.aboveShape = oneOf(q.get('curtainShape') ?? '', CURTAIN_SHAPES, 'shimmer');
   if (q.has('curtainSource')) {
     pr.curtain.source = oneOf(q.get('curtainSource') ?? '', CURTAIN_SOURCES, pr.curtain.source);
   }
@@ -905,7 +941,11 @@ export function mountRoomUi(
   aboveCtls.push(
     pzI.add(pr.curtain, 'aboveStrength', 0, 1.5, 0.01).name('真上の光の明るさ（日差しに対する割合）'),
     pzI.addColor(pr.curtain, 'aboveColor').name('真上の光の色'),
-    pzI.add(pr.curtain, 'aboveAngleDeg', 0, 180, 1).name('カーテンの向き（度。0 = 奥行き、90 = 左右）'),
+    pzI.add(pr.curtain, 'aboveShape', { 'H の網目に沿った光の幕（H と同じ大きさ・動き）': 'shimmer', '細長いすき間（カーテンの向きに伸ばす）': 'noise' }).name('真上の光の形'),
+    pzI.add(pr.curtain, 'swayM', 0, 2, 0.01).name('左右の揺れ幅（m。上端を支点に、下ほど大きく揺れる）'),
+    pzI.add(pr.curtain, 'swaySpeed', 0, 3, 0.01).name('揺れの速さ'),
+    pzI.add(pr.curtain, 'topM', 0, 40, 0.1).name('カーテンの上端の高さ（m、床から。0 で天井まで。天井より高くすると天井の上まで伸びる）'),
+    pzI.add(pr.curtain, 'aboveAngleDeg', 0, 180, 1).name('カーテンの向き（度。0 = 奥行き、90 = 左右。細長いすき間のとき）'),
     pzI.add(pr.curtain, 'aboveThrough').name('天井・壁をすり抜ける（オフで窓・ガラスを通る所だけ）'),
   );
   showAbove();
@@ -922,7 +962,7 @@ export function mountRoomUi(
     const display = el.querySelector<HTMLElement>('.display');
     const select = el.querySelector<HTMLElement>('select');
     Object.assign(el.style, { height: 'auto', flexDirection: 'column', alignItems: 'stretch', paddingTop: '3px', paddingBottom: '3px' });
-    if (name) Object.assign(name.style, { whiteSpace: 'normal', lineHeight: '1.35', minWidth: '0', width: 'auto', paddingRight: '0', paddingBottom: '3px' });
+    if (name) Object.assign(name.style, { whiteSpace: 'normal', lineHeight: '1.35', minWidth: '0', width: 'auto', maxWidth: 'none', flex: 'none', paddingRight: '0', paddingBottom: '3px' });
     if (widget) Object.assign(widget.style, { width: '100%', height: 'auto', position: 'relative' });
     if (display) Object.assign(display.style, { height: 'auto', lineHeight: '1.35', whiteSpace: 'normal', wordBreak: 'normal', overflowWrap: 'anywhere', paddingTop: '3px', paddingBottom: '3px' });
     if (select) Object.assign(select.style, { top: '0', bottom: '0', height: 'auto' });
@@ -1003,7 +1043,7 @@ export function mountRoomUi(
   } }, 'run').name('プリズムの設定を既定に戻す（出し方はそのまま）');
   // 保存はパネルのいちばん上の「部屋の設定を保存」と同じ（プリズムだけでなく、パネルの今の値をまとめて config/room.json に書く）
   fpz.add({ run: doSave }, 'run').name('プリズムの設定を保存（部屋の設定と一緒に config/room.json へ）');
-  fpz.add(saveState, 'text').name('保存').disable().listen();
+  wrapText(fpz.add(saveState, 'text').name('保存').disable().listen());
 
   // 光の軌跡：部屋の中央の空間を、たくさんの光の線が漂う（three-line-trails と同じ考え方の演出を書き直したもの）
   const tr = settings.trails;
@@ -1446,6 +1486,7 @@ export function codeDefaults(room: RoomGeometry, configWindow: WindowGeometry) {
       seaWindMS: 6, seaWaveScale: 1, seaRoughness: 0.004, seaScatter: 0.6, seaHazeM: 600, seaHorizon: 'flat' as SeaHorizon, poolSea: 'off' as PoolSea, poolSeaReachM: 2,
       clouds: false, cloudShadow: ROOM_DEFAULTS.cloudShadow as boolean, cloudAmount: 0.45, cloudOpacity: 0.8, glintCloud: true, glintCloudK: 1,
       cloudSizeM: 1500, cloudHeightM: 1500, windMS: 30, windFromDeg: 270,
+      cloudMethod: 'flat' as CloudMethod, cloudThickM: 800, cloudSteps: 24, cloudDetail: 0.5, cloudCirrus: 0.5, cloudCirrusWidth: 0.5, cloudPatchy: 0.5, cloudClump: 0.5,
       screenArea: false, screen: false, screenGain: 0.6,
       prism: { ...PRISM_DEFAULTS, curtain: { ...PRISM_DEFAULTS.curtain }, streaks: { ...PRISM_DEFAULTS.streaks }, hung: { ...PRISM_DEFAULTS.hung }, panel: { ...PRISM_DEFAULTS.panel }, beams: { ...PRISM_DEFAULTS.beams }, waves: { ...PRISM_DEFAULTS.waves }, organic: { ...PRISM_DEFAULTS.organic }, blobs: { ...PRISM_DEFAULTS.blobs }, shimmer: { ...PRISM_DEFAULTS.shimmer, palette: [...PRISM_DEFAULTS.shimmer.palette] } },
       trails: { ...TRAIL_DEFAULTS },

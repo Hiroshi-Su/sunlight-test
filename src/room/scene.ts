@@ -21,7 +21,7 @@ import type { Backend } from '../stage.ts';
 import { RoomCore } from './core.ts';
 import { GlRoomRenderer, type RoomRenderer } from './gl.ts';
 import { GpuRoomRenderer } from './gpu.ts';
-import { DEFAULT_HORIZON_POS, type RoomGeometry, type RoomInput, type RoomRenderSettings, type RoomView, type ViewCalibration, calibratedCamera, spotPose } from './model.ts';
+import { type CloudMethod, DEFAULT_HORIZON_POS, type RoomGeometry, type RoomInput, type RoomRenderSettings, type RoomView, type ViewCalibration, calibratedCamera, spotPose } from './model.ts';
 import { type TrailLayer, trailSceneColor } from './trails.ts';
 
 export * from './model.ts';
@@ -55,6 +55,8 @@ export interface RoomSceneOptions {
   trails?: TrailLayer | null;
   /** 読み込んだ部屋の形（STEP。src/room/step.ts）。null・省略なら四角い部屋。room の寸法はこの形の大きさに合わせておく */
   mesh?: RoomMesh | null;
+  /** 窓越しに見える空の雲の描き方（シェーダーに入れる描き方のコード。変えるときは部屋を作り直す） */
+  cloudMethod?: CloudMethod;
 }
 
 /** 合わせるための線に描くもの */
@@ -78,6 +80,7 @@ export function createRoomScene(
   const { widthM: W, depthM: D, heightM: H } = room;
   const core = new RoomCore(windowSide, room, facingAzimuth);
   core.setMesh(mesh);
+  core.cloudMethod = opts.cloudMethod ?? 'flat';
   const renderer: RoomRenderer = gpu ? new GpuRoomRenderer(gpu, core) : new GlRoomRenderer(core);
   const backend: Backend = gpu ? 'webgpu' : 'webgl';
   container.appendChild(renderer.canvas);

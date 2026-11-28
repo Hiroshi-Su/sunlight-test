@@ -126,6 +126,23 @@ export interface RoomRenderSettings {
   /** 雲のかたまりの大きさ（m）・高さ（m） */
   cloudSizeM: number;
   cloudHeightM: number;
+  /** 窓越しに直接見える空の雲の描き方（照り返し・映り込み・雲の影は、どの描き方でも flat の軽い計算）。docs/clouds.md
+   *  flat = 2D の模様（段階 1）、lit = 2D の雲＋光のふり（段階 2）、relief = 簡単な立体（段階 3）、volume = 立体（ボリューム。段階 4）、volumeMS = 立体＋多重散乱（段階 5） */
+  cloudMethod?: CloudMethod;
+  /** 雲の層の厚さ（m。粒の雲・ボリューム） */
+  cloudThickM?: number;
+  /** ボリュームの歩数（1 画素で雲の中を何か所調べるか。多いほど細かいが重い） */
+  cloudSteps?: number;
+  /** 細かい模様の強さ（0〜1。ボリュームの縁の崩れ方） */
+  cloudDetail?: number;
+  /** 高い所の筋雲（巻雲）の濃さ（0〜1。段階 2〜5） */
+  cloudCirrus?: number;
+  /** 高い所の筋雲（巻雲）の筋の太さ（0 = 細い・1 = 太い。省くと 0.5） */
+  cloudCirrusWidth?: number;
+  /** 雲のまだらさ（0〜1。雲の多い所と晴れ間の多い所の差。省くと 0.5） */
+  cloudPatchy?: number;
+  /** 雲のかたまり具合（0〜1。雲が 1 つずつ分かれた塊になる度合い。省くと 0.5） */
+  cloudClump?: number;
   /** 雲の高さでの風速（m/s）と、風が吹いてくる方位（度、真北 0・東 90） */
   windMS: number;
   windFromDeg: number;
@@ -402,6 +419,10 @@ export type MoonMode = (typeof MOON_MODES)[number];
 /** ガラスにできる面（面ぜんたいが枠なしの一枚ガラス。床は水盤なので除く） */
 export const GLASS_FACES = ['right', 'left', 'ceiling', 'front', 'back'] as const;
 export type GlassFace = (typeof GLASS_FACES)[number];
+/** 窓越しに見える空の雲の描き方（RoomRenderSettings.cloudMethod） */
+export const CLOUD_METHODS = ['flat', 'lit', 'relief', 'volume', 'volumeMS'] as const;
+export type CloudMethod = (typeof CLOUD_METHODS)[number];
+
 /** 天井の窓：none = なし、full = 天井いっぱい、skylight = 天窓（天井の中央の一部） */
 export const WINDOW_TOPS = ['none', 'full', 'skylight'] as const;
 export type WindowTop = (typeof WINDOW_TOPS)[number];
@@ -732,10 +753,19 @@ export interface PrismCurtain {
   aboveAngleDeg: number;
   /** 真上の光のとき、天井・壁をすり抜けて部屋の中に降りる（false なら窓・ガラスを通る所だけ。天井の窓がなければ届かない） */
   aboveThrough: boolean;
+  /** 真上の光のときの形（shimmer = H の網目に沿った光の幕。H と同じ大きさ・動き / noise = 細長いすき間。「カーテンの向き」に伸ばす） */
+  aboveShape?: CurtainShape;
+  /** 真上の光のとき、上端を支点に下ほど大きく左右へ揺れる幅（m）と速さ（0 で揺れない） */
+  swayM?: number;
+  swaySpeed?: number;
+  /** 真上の光のとき、カーテンの上端の高さ（m、床から。0 で天井まで。天井より高くすると、天井の上まで筋が伸びて上端で薄くなる） */
+  topM?: number;
 }
 
 export const CURTAIN_FUSES = ['off', 'curtain', 'shimmer'] as const;
 export const CURTAIN_SOURCES = ['sun', 'above'] as const;
+export const CURTAIN_SHAPES = ['shimmer', 'noise'] as const;
+export type CurtainShape = (typeof CURTAIN_SHAPES)[number];
 export type CurtainSource = (typeof CURTAIN_SOURCES)[number];
 export type CurtainFuse = (typeof CURTAIN_FUSES)[number];
 

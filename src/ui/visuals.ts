@@ -1,5 +1,6 @@
 // visuals モードの UI：映像の選択・調整パネル（lil-gui）と現在値の表示
 import GUI from 'lil-gui';
+import { wrapText } from './gui-text.ts';
 import type { Clock } from '../clock.ts';
 import type { ParamValues, VisualsConfig } from '../config.ts';
 import { kelvinAt } from '../palette.ts';
@@ -67,14 +68,14 @@ export function mountVisuals(clock: Clock, initial: VisualsConfig, hooks: Visual
     const links = active.sunLinks ?? [];
     if (links.length === 0) {
       sunLinkState['none'] = '日差しの値を使うパラメータはありません';
-      sunFolder.add(sunLinkState, 'none').name('状態').disable();
+      wrapText(sunFolder.add(sunLinkState, 'none').name('状態').disable());
       return;
     }
     links.forEach((link, i) => {
       const key = `link${i}`;
       sunLinkState[key] = '…';
       const label = link.toggle ? (active.params[link.toggle]?.label ?? link.toggle) : '常時（切替なし）';
-      sunFolder!.add(sunLinkState, key).name(label).disable().listen();
+      wrapText(sunFolder!.add(sunLinkState, key).name(label).disable().listen());
     });
   };
   const USES_LABEL: Record<string, string> = {
@@ -126,7 +127,7 @@ export function mountVisuals(clock: Clock, initial: VisualsConfig, hooks: Visual
   const bench = { text: '' };
   const fperf = gui.addFolder('性能');
   fperf.add({ run: async () => { bench.text = '計測中…'; bench.text = await hooks.benchmark(); } }, 'run').name('ベンチマーク（60 フレーム）');
-  fperf.add(bench, 'text').name('結果').disable().listen();
+  wrapText(fperf.add(bench, 'text').name('結果').disable().listen());
 
   // ---- 書き出し・保存 ----
   const status = { text: '' };
@@ -143,7 +144,7 @@ export function mountVisuals(clock: Clock, initial: VisualsConfig, hooks: Visual
       }
     },
   }, 'save').name('設定を保存（config/visuals.json）');
-  fx.add(status, 'text').name('状態').disable().listen();
+  wrapText(fx.add(status, 'text').name('状態').disable().listen());
 
   const snapshot = (): VisualsConfig => ({
     ...structuredClone(cfg),

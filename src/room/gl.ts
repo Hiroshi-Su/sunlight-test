@@ -86,6 +86,10 @@ uniform int uCloudShadow;    // 雲が日差しをさえぎる
 uniform float uCloudY;       // 雲の高さ（m）
 uniform float uCloudScale;   // 1 / 雲のかたまりの大きさ（1/m）
 uniform float uCloudAmount, uCloudContrast, uCloudOpacity;
+uniform vec2 uCloudGroup;    // 雲の群れ方：まだら（雲の多い所・晴れ間の多い所）・かたまり（1 つずつ分かれた塊）（0〜1）
+uniform float uCirrusW;      // 高い所の筋雲の筋の太さ（0 = 細い・1 = 太い）
+uniform float uCloudMode;    // 窓越しに見える空の雲の描き方（0 = 2D、1 = 光のふり、2 = 粒、3 = ボリューム、4 = ボリューム＋多重散乱）
+uniform vec4 uCloudVol;      // 雲の層の厚さ（m）・ボリュームの歩数・細かい模様の強さ
 uniform float uGlintCloud;   // 海・水盤に映るきらめきを雲で弱める度合い（0 で弱めない）
 uniform vec3 uCloudOffA, uCloudOffB;  // 雲の流れ（xy）と形の変化（z）。B は巻き戻した後の同じ動き
 uniform float uCloudBlend;
@@ -119,6 +123,7 @@ uniform vec4 uCurtLook;      // I：空気の中の筋の濃さ・前に散る�
 uniform float uCurtFuse;     // I：H と融合（0 = しない、1 = カーテン主体、2 = H 主体：面に影を出さない）
 uniform vec4 uCurtSrc;       // I：光の出どころ（x：0 = 日差し（太陽・月）、1 = 真上の別の光）・y：真上の光が天井・壁をすり抜ける（1）か窓・ガラスを通る所だけ（0）・zw：真上の光のときの、すき間を伸ばす向きに垂直な向き
 uniform vec3 uCurtE;         // I：真上の光の明るさと色
+uniform vec4 uCurtTop;       // I：真上の光のとき、カーテンの上端の高さ（部屋の座標）・左右の揺れ幅（m）・揺れの進み・形（0 = 細長いすき間、1 = H の網目に沿う）
 uniform vec4 uShimShape;     // H：網目の大きさ（m）・線の太さ・ゆがみ・形の変化の進み
 uniform vec4 uShimLook;      // H：線のない所の明るさ・線の明るさ・虹のずれ・膜の虹色の濃さ
 uniform vec4 uShimColor;     // H：線の縁の色の数・虹の色の範囲の始め・終わり・色の濃さ
@@ -1033,15 +1038,45 @@ float cloudSum(vec2 q, vec3 off, int octaves) {
   }
   return s;
 }
-float cloudDensity(vec2 xz, int octaves) {
-  vec2 q = xz * uCloudScale;
-  float s = cloudSum(q, uCloudOffA, octaves);
-  if (uCloudBlend > 0.0) {
-    float w = uCloudBlend;
-    s = (s * (1.0 - w) + cloudSum(q, uCloudOffB, octaves) * w) / sqrt((1.0 - w) * (1.0 - w) + w * w);
+vec2 cloudCellHash(vec2 c) { return fract(sin(vec2(dot(c, vec2(127.1, 311.7)), dot(c, vec2(269.5, 183.3)))) * 43758.5453); }
+// 雲の群れ方の模様：x = まだら（雲の大きさの約 4.5 倍のゆっくりした模様。雲の多い所と晴れ間の多い所）、
+// y = かたまり（升目ごとに大きさのちがう丸い塊を 1 つ置く。ボロノイ。塊の中心は時間でゆっくり動く）
+vec2 cloudGroups(vec2 q, vec3 off) {
+  vec2 p = q + off.xy;
+  float g = snoise(vec3(p * 0.22 + vec2(31.7, 5.3), off.z * 0.25));
+  vec2 c = p * 0.8, i = floor(c), f = c - i;
+  float k = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 o = vec2(float(x), float(y)), h = cloudCellHash(i + o);
+      vec2 pt = o + 0.2 + 0.6 * h + 0.12 * sin(off.z * 3.0 + 6.2832 * h.yx);
+      // 塊ごとに大きさ・濃さを変える（小さく薄い塊もあると、本物の積雲の群れらしい）
+      float r = 0.22 + 0.45 * fract(h.x * 7.31 + h.y * 3.17);
+      float a = 0.55 + 0.45 * fract(h.x * 13.7 + h.y * 5.93);
+      float dd = length(f - pt) / r;
+      k = max(k, a * (1.0 - dd * dd));
+    }
   }
+  return vec2(g, k);
+}
+// 雲の模様（雲の量で切り抜く前の値。0.5 前後）。2D の雲・雲の影・光のふり・立体の雲の広がりで同じものを使う
+float cloudField(vec2 q, int octaves) {
+  float s = cloudSum(q, uCloudOffA, octaves);
+  float w = uCloudBlend;
+  if (w > 0.0) s = (s * (1.0 - w) + cloudSum(q, uCloudOffB, octaves) * w) / sqrt((1.0 - w) * (1.0 - w) + w * w);
+  // かたまりを強くするほど、なめらかな模様を弱めて、塊の形を前に出す
+  float d = 0.5 + 0.5 * s * uCloudContrast * (1.0 - 0.35 * uCloudGroup.y);
+  if (uCloudGroup.x + uCloudGroup.y > 0.0) {
+    vec2 e = cloudGroups(q, uCloudOffA);
+    if (w > 0.0) e = mix(e, cloudGroups(q, uCloudOffB), w);
+    // 雲の量を変えても、全体の雲の割合がほぼ変わらないように差し引く値（0.24）を決めた
+    d += 0.45 * uCloudGroup.x * e.x + 0.55 * uCloudGroup.y * (e.y - 0.24);
+  }
+  return d;
+}
+float cloudDensity(vec2 xz, int octaves) {
   // 雲の量でしきい値を決め、それより濃い所を雲にする（量 0 で快晴、1 で全天の雲）。境目は少しぼかす
-  float d = 0.5 + 0.5 * s * uCloudContrast;
+  float d = cloudField(xz * uCloudScale, octaves);
   float th = 0.8 - 0.6 * uCloudAmount;
   return smoothstep(th - 0.12, th + 0.12, d);
 }
@@ -1052,19 +1087,76 @@ float cloudDensity(vec2 xz, int octaves) {
 // すき間は、太陽の方位に垂直な向きに細長く伸ばす（カーテンらしく見える）。部屋の中（と床の下の水盤）だけに掛け、窓の外の海などには掛けない
 // 点 p から日差しの向きに空の面までさかのぼった位置（m）。雲はゆっくり横（太陽の方位に垂直な向き）へ流れるので、流れた分を引く
 // 光の出どころを真上の別の光にしたときは、筋は真下へ降り、すき間を伸ばす向きはパネルの「カーテンの向き」。日差し（太陽・月）は I の影響を受けない
+// E・F・G・H・I で使う揺らぎと網目（I の真上の光の形にも使うので、部屋の光の計算からも読めるここに置く）
+// ゆっくり形を変える、なめらかな揺らぎ（-1〜1 くらい）。座標を自分の揺らぎで少しゆがめて、丸みのある不規則な形にする
+float orgNoise(vec2 q, float t) {
+  vec2 w = q + 0.6 * vec2(sin(q.y * 1.7 + t * 0.9), sin(q.x * 1.3 - t * 0.7));
+  return 0.5 * sin(w.x * 2.1 + t) + 0.35 * sin(w.y * 2.7 - 1.3 * t + 1.1) + 0.15 * sin((w.x + w.y) * 4.3 + 0.7 * t);
+}
+vec2 shimHash(vec2 c) {
+  return fract(sin(vec2(dot(c, vec2(127.1, 311.7)), dot(c, vec2(269.5, 183.3)))) * 43758.5453);
+}
+// x のいちばん近い網目の線までの距離（網目の 1 つ分 = 1）
+float shimCell(vec2 x, float t) {
+  vec2 i = floor(x), f = fract(x);
+  float d1 = 8.0, d2 = 8.0;
+  for (int b = -1; b <= 1; b++) {
+    for (int a = -1; a <= 1; a++) {
+      vec2 g = vec2(float(a), float(b));
+      vec2 r = g + 0.5 + 0.4 * sin(t + 6.2832 * shimHash(i + g)) - f;
+      float d = dot(r, r);
+      if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+    }
+  }
+  return sqrt(d2) - sqrt(d1);
+}
 bool curtAbove() { return uCurtSrc.x > 0.5; }
+// H の網目に沿った幕のぼかし（網目の 1 つ分 = 1）。空気の中の筋を調べる点の間隔に合わせて幕を広げ、細い幕を飛ばして縞（モアレ）が出ないようにする
+float gCurtBlur = 0.0;
+// H の網目に沿った幕の、厚みの半分と縁の幅（網目の 1 つ分 = 1）
+vec2 curtSheetW() { return vec2(0.01 + 0.12 * (0.75 - uCurtShape.z) / 1.5, 0.03 + 0.4 * uCurtShape.w); }
+// H の網目に沿った幕の、平均の明るさ（照り返しで使う。細かい網目を平均すると一様な光になる）。
+// 網目の線の長さは 1 つ分の面積あたり約 2 なので、線のまわりの幅 w の帯は面積の約 2w。幕を出すのはまだらの約半分
+float curtSheetAvg() {
+  vec2 sw = curtSheetW();
+  return mix(uCurtLook.z, 1.0, 0.5 * min(1.0, 2.0 * (sw.x + 0.5 * sw.y)));
+}
+// 真上の光のときの、カーテンの上端の高さ（m、部屋の座標）
+float curtTop() { return uCurtTop.x; }
+// 真上の光のとき、上端を支点に、下ほど大きく左右（x の向き）へ揺らす（つるした布のように。奥行きの位置で揺れ方を少しずらす）
+float curtSway(vec3 p) {
+  if (!curtAbove() || uCurtTop.y <= 0.0) return 0.0;
+  float hang = clamp((curtTop() - p.y) / max(curtTop() - uRoomMin.y, 0.1), 0.0, 1.0);
+  float ph = uCurtTop.z;
+  return uCurtTop.y * hang * (0.65 * sin(ph + 0.45 * p.z) + 0.35 * sin(1.63 * ph + 0.9 * p.z + 1.7));
+}
 vec3 curtL() { return curtAbove() ? vec3(0.0, 1.0, 0.0) : uSunDir; }
 vec2 curtAz() { return curtAbove() ? uCurtSrc.zw : normalize(uSunDir.xz + vec2(1e-5, 0.0)); }
 vec2 curtainPlane(vec3 p) {
   vec3 L = curtL();
   vec2 az = curtAz();
   vec2 q = p.xz + L.xz * ((uRoomMax.y + 20.0 - p.y) / max(L.y, 0.02));
+  q.x += curtSway(p);
   return q - vec2(-az.y, az.x) * (1.5 * uCurtLook.w * uCurtShape.x * uCurtShape.y);
 }
 float curtainMask(vec3 p) {
   if (uCurtOn < 0.5 || (!curtAbove() && uSunDir.y <= 0.02)) return 1.0;
-  if (p.x < uRoomMin.x - 0.1 || p.x > uRoomMax.x + 0.1 || p.z < uRoomMin.z - 0.1 || p.z > uRoomMax.z + 0.1 || p.y > uRoomMax.y + 0.1 || p.y < uRoomMin.y - 3.0) return 1.0;
+  if (p.x < uRoomMin.x - 0.1 || p.x > uRoomMax.x + 0.1 || p.z < uRoomMin.z - 0.1 || p.z > uRoomMax.z + 0.1 || p.y > max(uRoomMax.y, curtAbove() ? curtTop() : 0.0) + 0.1 || p.y < uRoomMin.y - 3.0) return 1.0;
   vec2 q = curtainPlane(p);
+  // 真上の光で「H の網目に沿う」形：H と同じ網目（同じ大きさ・ゆがみ・動き）の線のまわりだけを光の幕にする。
+  // 幕の厚みは「日が差す所の割合」、縁は「縁のやわらかさ」で決める
+  if (curtAbove() && uCurtTop.w > 0.5) {
+    float ts = uShimShape.w;
+    vec2 x = q / uShimShape.x;
+    x += uShimShape.z * vec2(orgNoise(x * 0.5, ts), orgNoise(x * 0.5 + 7.3, 1.1 * ts));
+    float e = shimCell(x, ts);
+    vec2 sw = curtSheetW();
+    // 調べる点の間隔だけ幕を広げ、そのぶん淡くする（光の量は変えない）
+    float b = gCurtBlur, wE = sw.x + 0.5 * sw.y;
+    // 網目の全部の線を幕にすると混み合うので、網目の 3 つ分くらいの大きさのまだらで、幕を出す所を半分ほどにする（形の変化と一緒にゆっくり動く）
+    float sheetOn = smoothstep(-0.15, 0.35, snoise(vec3(q / (3.0 * uShimShape.x), 0.15 * ts)));
+    return mix(uCurtLook.z, 1.0, sheetOn * (1.0 - smoothstep(sw.x, sw.x + sw.y + b, e)) * wE / (wE + 0.5 * b));
+  }
   vec2 az = curtAz();
   vec2 uv = vec2(dot(q, vec2(-az.y, az.x)) / uCurtShape.y, dot(q, az)) / uCurtShape.x;
   float t = uCurtLook.w;
@@ -1141,10 +1233,192 @@ vec3 lighthouseSky(vec3 o, vec3 d, float tMax) {
   float lamp = exp(-ang * ang / (core * core)) / (PI * core * core) + uLhLook.y * exp(-ang * ang / 4e-4) / (PI * 4e-4);
   return col + uLhI / dl2 * (0.02 + lhProfile(-wl)) * lamp;
 }
+// ---- 窓越しに直接見える空の雲（描き方を選べる。docs/clouds.md）----
+// 照り返し・映り込み・雲の影は、どの描き方でも下の cloudySky の軽い計算（2D ノイズ）。選んだ描き方は、窓越しに直接見える空の画素だけで
+// 計算し（gCloudHQ）、1 画素に 1 回だけ求めて、画素の中の 4 点で使い回す（gCloudDone）。値は rgb = 雲が足す光、a = 雲を通り抜ける割合
+bool gCloudHQ = false;
+bool gCloudDone = false;
+vec4 gCloudVal = vec4(0.0, 0.0, 0.0, 1.0);
+float gJit = 0.5; // 画素ごとのずらし（0〜1。立体の雲の歩きはじめをずらし、縞を出さない）
+// #cloudany
+vec3 cloudAmbient() { return 0.5 * (uSkyTop + uSkyBottom); }
+float cloudHG(float c, float g) { float g2 = g * g; return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5)); }
+// 太陽の向きへの散り方（前に強く散り、少し後ろにも。どの向きにも同じに散るときを 1 とした倍率、3 まで）
+float cloudPhase(float c) { return min(3.0, 4.0 * PI * (0.7 * cloudHG(c, 0.6) + 0.3 * cloudHG(c, -0.25))); }
+
+// 雲の塊の模様（ビロウ）：ノイズの絶対値を反転すると、丸い塊がつながった形（積雲のもこもこ）になる。ゆがめて（domain warp）まっすぐな縁をなくす
+float cloudLumps(vec2 q, vec3 off, bool cheap) {
+  vec2 qq = q + off.xy;
+  vec2 w = cheap ? vec2(0.0) : 0.3 * vec2(snoise(vec3(qq * 1.7, off.z)), snoise(vec3(qq * 1.7 + 5.2, off.z)));
+  float b = 0.0, a = 0.5, f = 3.0, n = 0.0;
+  for (int i = 0; i < 3; i++) {
+    if (cheap && i > 0) break;
+    b += a * (1.0 - abs(snoise(vec3((qq + w) * f, off.z * 1.5 + float(i) * 3.1))));
+    n += a;
+    f *= 2.1;
+    a *= 0.5;
+  }
+  return b / n;
+}
+// 雲の厚み（0〜1）：広がりの模様（2D の雲・雲の影と同じ）を、塊の模様で崩す。cheap は粗い計算（光の通り抜けを調べる所）
+float cloudThick(vec2 xz, bool cheap) {
+  vec2 q = xz * uCloudScale;
+  float d = cloudField(q, cheap ? 2 : 4);
+  float b = cloudLumps(q, uCloudOffA, cheap);
+  if (uCloudBlend > 0.0) b = mix(b, cloudLumps(q, uCloudOffB, cheap), uCloudBlend);
+  float th = 0.8 - 0.6 * uCloudAmount;
+  return clamp((d + 0.28 * (b - 0.65) - th) / 0.3, 0.0, 1.0);
+}
+// 雲の明るさ：太陽の光（sunlit = 雲の中を通り抜けて届く割合）と空の光。厚い所（雲の底）は空の光が届きにくく、青みのある灰色
+vec3 cloudLight(vec3 d, float sunlit, float thick) {
+  return uSunE * (0.35 * sunlit * cloudPhase(dot(d, uSunDir))) + cloudAmbient() * mix(1.05, 0.55, thick);
+}
+// 高い所の筋雲（巻雲）：雲の高さの 4 倍に、一方向に長く伸ばしてゆがめた筋の模様。雲の量（cloudVol.w）で濃さを決める
+vec4 cloudCirrus(vec3 o, vec3 d) {
+  if (uCloudVol.w <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);
+  float fade = smoothstep(0.02, 0.25, d.y);
+  vec2 xz = o.xz + d.xz * ((uCloudY * 4.0 - o.y) / max(d.y, 1e-3));
+  vec2 q = xz * uCloudScale * 0.35 + uCloudOffA.xy * 0.5;
+  float z = uCloudOffA.z * 0.4;
+  // 筋雲のある所（まばら。空の一部だけ）
+  float cirPatch = smoothstep(0.35, 0.8, 0.5 + 0.5 * snoise(vec3(q * 0.4 + 9.1, z)));
+  if (cirPatch <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);
+  // 刷毛でなでたような筋：一方向に伸ばしたノイズを大きくゆがめて扇のように広げ、濃い所だけを残す。細かい刷毛目を少し重ねる
+  vec2 w = 0.9 * vec2(snoise(vec3(q * 0.6, z)), snoise(vec3(q * 0.6 + 3.3, z)));
+  vec2 r = (q + w) * vec2(0.7, 4.5);
+  float f = 0.6 * snoise(vec3(r, z)) + 0.3 * snoise(vec3(r * vec2(2.0, 2.5) + 1.7, z)) + 0.1 * snoise(vec3(r * vec2(4.0, 6.0) + 3.1, z));
+  // 筋の太さ（uCirrusW）：残す濃さの下限を上げるほど、筋は細く薄くなる（0.5 で前と同じ）
+  float lo = 0.1 + (0.5 - uCirrusW) * 0.8;
+  float fib = smoothstep(lo, lo + 0.6 * (0.4 + 1.2 * uCirrusW), f) * (0.75 + 0.25 * (1.0 - abs(snoise(vec3(r * vec2(1.0, 4.0) + 7.7, z)))));
+  float a = 0.45 * uCloudVol.w * cirPatch * fib * fade;
+  float c = max(dot(d, uSunDir), 0.0);
+  return vec4((uSunE * (0.25 + 0.6 * pow(c, 4.0)) + 1.1 * cloudAmbient()) * a, 1.0 - a);
+}
+// 奥の層（back）の手前に、手前の層（front）を重ねる
+vec4 cloudOver(vec4 front, vec4 back) { return vec4(back.rgb * front.a + front.rgb, back.a * front.a); }
+// #end
+
+// #cloudlit
+// 段階 2：2D の雲＋光のふり。厚みの模様の上の 1 点で、太陽の方へずらした 2 か所の厚みを、日差しが雲の中を通る道のりとみなす
+vec4 cloudLit(vec3 o, vec3 d) {
+  float fade = smoothstep(0.02, 0.2, d.y);
+  vec2 xz = o.xz + d.xz * ((uCloudY - o.y) / max(d.y, 1e-3));
+  float th0 = cloudThick(xz, false);
+  float a = uCloudOpacity * smoothstep(0.0, 0.45, th0) * fade; // 縁はやわらかく透ける
+  vec2 sd = uSunDir.xz / max(length(uSunDir.xz), 1e-3);
+  float e = (0.04 + 0.06 * length(uSunDir.xz)) / uCloudScale;
+  float od = 0.6 * th0 + cloudThick(xz + sd * e, true) + 0.5 * cloudThick(xz + sd * (2.0 * e), true);
+  vec4 low = vec4(cloudLight(d, exp(-2.0 * od), th0) * a, 1.0 - a);
+  return cloudOver(low, cloudCirrus(o, d));
+}
+// #end
+
+// #cloudvol
+// 段階 3〜5：立体の雲。ゲームの作り方（Horizon Zero Dawn の Schneider 2015・2017）に合わせる：
+//   天気の地図（2D）：広がり（雲の影と同じ模様）と雲の種類（0 = 層雲：低く平ら、1 = 積雲：底が平らで高く盛り上がる）
+//   → 種類ごとの高さの形 → 形の模様（Perlin-Worley：なめらかなノイズを、塊の模様（Worley の代わりのビロウ）で崩す）
+//   → 広がりで削る（remap）→ 細かい模様で縁を崩す（下は筋っぽく、上はもこもこ）
+float cloudRemap(float v, float lo, float hi, float a, float b) { return a + (v - lo) / max(hi - lo, 1e-4) * (b - a); }
+float cloudDen(vec3 p, bool cheap, bool detail) {
+  float h = (p.y - uCloudY) / uCloudVol.x;
+  if (h <= 0.0 || h >= 1.0) return 0.0;
+  // 天気の地図：広がり（2D の雲と同じ模様を、境目をなだらかにして）と雲の種類
+  vec2 q = p.xz * uCloudScale;
+  float th = 0.8 - 0.6 * uCloudAmount;
+  float cov = smoothstep(th - 0.12, th + 0.15, cloudField(q, cheap ? 2 : 3));
+  if (cov <= 0.001) return 0.0;
+  float type = smoothstep(-0.5, 0.5, snoise(vec3(q * 0.35 + uCloudOffA.xy * 0.35 + 11.3, uCloudOffA.z * 0.3)));
+  // 種類ごとの高さの形（層雲は薄く、積雲は底が平らで高い）
+  float strat = smoothstep(0.0, 0.05, h) * (1.0 - smoothstep(0.12, 0.3, h));
+  float cumu = smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(0.4, 0.95, h));
+  float hg = mix(strat, cumu, type);
+  // 形の模様（Perlin-Worley）：なめらかなノイズを、塊の模様で崩す（丸い塊がつながった、積雲らしい輪郭）
+  float worley = cloudLumps(q * 1.3, uCloudOffA, cheap);
+  float perlin = 0.5 + 0.5 * cloudSum(q * 2.0 + 3.7, uCloudOffA, cheap ? 1 : 2);
+  float shape = clamp(cloudRemap(perlin, worley - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
+  // 広がりで削る（広がりの薄い所ほど、形の濃い所だけが残る）
+  float den = clamp(cloudRemap(shape * hg, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0) * cov;
+  if (detail && den > 0.0) {
+    // 細かい模様で縁を崩す：下は筋っぽく（反転した塊）、上はもこもこ（塊）
+    vec3 f = vec3(q * 7.0 + uCloudOffA.xy * 7.0, h * 4.0 + uCloudOffA.z * 2.0);
+    float hf = 0.65 * (1.0 - abs(snoise(f))) + 0.35 * (1.0 - abs(snoise(f * 2.3 + 1.7)));
+    hf = mix(1.0 - hf, hf, clamp(h * 6.0, 0.0, 1.0));
+    den = clamp(cloudRemap(den, hf * 0.55 * uCloudVol.z, 1.0, 0.0, 1.0), 0.0, 1.0);
+  }
+  return den;
+}
+vec4 cloudVolume(vec3 o, vec3 d) {
+  int mode = int(uCloudMode + 0.5); // 2 = 簡単な立体、3 = ボリューム、4 = ボリューム＋多重散乱
+  float fade = smoothstep(0.02, 0.2, d.y) * uCloudOpacity;
+  float ta = max((uCloudY - o.y) / d.y, 0.0), tb = (uCloudY + uCloudVol.x - o.y) / d.y;
+  vec4 cir = cloudCirrus(o, d);
+  if (tb <= ta) return cir; // 雲の層より上にいる
+  float len = min(tb - ta, uCloudVol.x * 4.0); // 地平線の近くは雲の中の道のりが長くなりすぎるので、厚さの 4 倍まで
+  int n = mode == 2 ? 12 : int(uCloudVol.y + 0.5);
+  int nl = mode == 2 ? 2 : 4;
+  bool detail = mode >= 3;
+  float dt = len / float(n);
+  const float K = 0.035; // 濃さ 1 のとき、1 m あたりに消える割合
+  float cosT = dot(d, uSunDir);
+  float lstep = uCloudVol.x * (mode == 2 ? 0.3 : 0.18);
+  // 粉のような見え方（Beer-Powder。Schneider 2015）：太陽と反対の側から見るときほど、太陽を向いた縁が暗い
+  float pw = 0.5 * (1.0 - max(cosT, 0.0));
+  vec3 L = vec3(0.0);
+  float T = 1.0;
+  for (int i = 0; i < 64; i++) {
+    if (i >= n) break;
+    vec3 p = o + d * (ta + (float(i) + gJit) * dt);
+    float den = cloudDen(p, false, detail);
+    if (den < 0.003) continue;
+    float od = 0.0;
+    for (int k = 0; k < 4; k++) {
+      if (k >= nl) break;
+      od += cloudDen(p + uSunDir * ((float(k) + 0.5) * lstep), true, false);
+    }
+    od *= K * lstep;
+    float hgt = (p.y - uCloudY) / uCloudVol.x;
+    vec3 Ls;
+    if (mode == 4) {
+      // 多重散乱の近似（Wrenninge 2013）：消え方・前への散り方を弱めた光を 3 段重ねる（雲の中まで明るく白い）。
+      // 太陽を向いた縁は少し暗くする（粉のような見え方。Schneider 2015）
+      float sum = 0.0, a = 1.0, b = 1.0, c = 1.0;
+      for (int j = 0; j < 3; j++) {
+        sum += a * exp(-od * b) * cloudPhase(cosT * c);
+        a *= 0.5; b *= 0.4; c *= 0.6;
+      }
+      float powder = 1.0 - exp(-2.0 * od - den * 0.5);
+      Ls = uSunE * (0.35 * sum * mix(1.0, powder, pw)) + cloudAmbient() * (0.55 + 0.5 * hgt);
+    } else {
+      float powder = 1.0 - exp(-2.0 * od - den * 0.5);
+      Ls = uSunE * (0.35 * exp(-od) * cloudPhase(cosT) * mix(1.0, powder, pw)) + cloudAmbient() * (0.5 + 0.5 * hgt);
+    }
+    float dT = exp(-K * den * dt);
+    L += T * Ls * (1.0 - dT);
+    T *= dT;
+    if (T < 0.02) break;
+  }
+  return cloudOver(vec4(L * fade, mix(1.0, T, fade)), cir);
+}
+// #end
+
 // 雲のある空：点 o から向き d（上向き）に見える空の明るさ（灯台の光も足す）
 vec3 cloudySky(vec3 o, vec3 d) {
   vec3 sky = skyRadiance(d) + lighthouseSky(o, d, 1e9);
   if (uCloudOn == 0 || d.y <= 0.0) return sky;
+  // 窓越しに直接見える空：選んだ描き方（1 画素に 1 回だけ求める）
+  if (gCloudHQ && uCloudMode > 0.5) {
+    // 選んだ描き方のコードだけをシェーダーに入れる（使わない描き方のコードがあるだけで、雲を出さないときも 1 フレームが約 1.3ms 遅くなった）
+    if (!gCloudDone) {
+      // #cloudlit
+      gCloudVal = cloudLit(o, d);
+      // #end
+      // #cloudvol
+      gCloudVal = cloudVolume(o, d);
+      // #end
+      gCloudDone = true;
+    }
+    return sky * gCloudVal.a + gCloudVal.rgb;
+  }
   float t = (uCloudY - o.y) / max(d.y, 1e-3);
   float dens = cloudDensity(o.xz + d.xz * t, 5);
   // 地平線に近い雲は遠すぎて、空気でかすむ
@@ -1334,7 +1608,10 @@ vec3 seaRadiance(vec3 o, vec3 d) {
   vec2 dh = normalize(d.xz + 1e-6), sh = normalize(uSunDir.xz + 1e-6);
   float toward = pow(0.5 + 0.5 * dot(dh, sh), 4.0);
   vec3 body = uSeaBody + uSunE * (vec3(0.02, 0.09, 0.07) * (uSeaLook.y * crest * (0.25 + toward) * max(uSunDir.y, 0.0)));
+  bool hq = gCloudHQ;
+  gCloudHQ = false; // 海に映る空は、どの雲の描き方でも軽い計算
   vec3 c = F * cloudySky(x, r) + uSeaGlintE * (seaGlint(n, v, uSeaLook.x + sw.w) * glintTrans(x)) + (1.0 - F) * body;
+  gCloudHQ = hq;
   // 灯台の光が当たっている海面のきらめき（帯がこちらを向いたときは、灯火から手前へ光の道ができる）
   if (uLhOn > 0.0) {
     vec3 lv = uLhPos - x;
@@ -1379,6 +1656,10 @@ bool seesOutside(vec3 p, vec3 l) {
 // I を真上の別の光にしたとき：点 p に真上から光が届くか（すり抜けるなら天井・壁があっても届く。窓・ガラスを通る所だけなら、真上に外が見えるか）
 bool curtReach(vec3 p) { return uCurtSrc.y > 0.5 || seesOutside(p, vec3(0.0, 1.0, 0.0)); }
 // I を真上の別の光にしたとき、面の点 p（向き n）が受ける光。カーテンの模様の所だけ明るい（カーテンの外は「カーテンの外に残る日差し」の割合）。H 主体で融合するときは模様を出さない
+vec3 curtainLightAvg(vec3 p, vec3 n) {
+  if (uCurtOn < 0.5 || n.y <= 0.0 || !curtReach(p)) return vec3(0.0);
+  return uCurtE * ((uCurtFuse > 1.5 ? 1.0 : curtSheetAvg()) * n.y);
+}
 vec3 curtainLightBase(vec3 p, vec3 n) {
   if (uCurtOn < 0.5 || !curtAbove() || n.y <= 0.0) return vec3(0.0);
   float m = uCurtFuse > 1.5 ? 1.0 : curtainMask(p);
@@ -1726,7 +2007,9 @@ vec3 skyBsdf(vec3 n, vec3 d, float t, int k) {
 }
 
 vec3 sunIrradiance(vec3 p, vec3 n) {
-  vec3 cl = curtainLightBase(p, n); // I を真上の別の光にしたときの光（照り返しにも入れる。きらめきの網目は省く）
+  // I を真上の別の光にしたときの光（照り返しにも入れる。きらめきの網目は省く）。
+  // H の網目に沿った幕は、照り返しでは網目を計算せず平均の明るさにする（跳ね返るたびに網目を計算すると重い。照り返しでは細かい形は見えない）
+  vec3 cl = uCurtTop.w > 0.5 && curtAbove() ? curtainLightAvg(p, n) : curtainLightBase(p, n);
   if (uSunE.x + uSunE.y + uSunE.z <= 0.0) return cl;
   vec3 l = sunDirAt(vec2(rnd(), rnd()));
   float c = dot(n, l);
@@ -2046,11 +2329,6 @@ vec3 patternLight(vec3 p, vec3 n) {
 }
 
 // ---- E・F・G 共通：有機的な縁 ----
-// ゆっくり形を変える、なめらかな揺らぎ（-1〜1 くらい）。座標を自分の揺らぎで少しゆがめて、丸みのある不規則な形にする
-float orgNoise(vec2 q, float t) {
-  vec2 w = q + 0.6 * vec2(sin(q.y * 1.7 + t * 0.9), sin(q.x * 1.3 - t * 0.7));
-  return 0.5 * sin(w.x * 2.1 + t) + 0.35 * sin(w.y * 2.7 - 1.3 * t + 1.1) + 0.15 * sin((w.x + w.y) * 4.3 + 0.7 * t);
-}
 // 内側の淡い色（明るさはそのまま、amt で濃さ）
 vec3 pastelTint(vec2 q, float t, float amt) {
   vec3 h = spectrumPure(fract(0.5 + 0.6 * orgNoise(q, t)));
@@ -2112,23 +2390,6 @@ vec3 organicSun(vec3 p, vec3 n) {
 
 // H：水のきらめき。窓の面の上の位置で、ゆっくり動く点で区切った網目を作り、網目の線を明るくする（水底に映る光のように）。
 // 赤・緑・青で網目を少しずつずらして読むので線の縁が虹色になり、線のまわりには薄い膜のような虹色をにじませる。日差しに掛ける倍率（色ごと）を返す
-vec2 shimHash(vec2 c) {
-  return fract(sin(vec2(dot(c, vec2(127.1, 311.7)), dot(c, vec2(269.5, 183.3)))) * 43758.5453);
-}
-// x のいちばん近い網目の線までの距離（網目の 1 つ分 = 1）
-float shimCell(vec2 x, float t) {
-  vec2 i = floor(x), f = fract(x);
-  float d1 = 8.0, d2 = 8.0;
-  for (int b = -1; b <= 1; b++) {
-    for (int a = -1; a <= 1; a++) {
-      vec2 g = vec2(float(a), float(b));
-      vec2 r = g + 0.5 + 0.4 * sin(t + 6.2832 * shimHash(i + g)) - f;
-      float d = dot(r, r);
-      if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
-    }
-  }
-  return sqrt(d2) - sqrt(d1);
-}
 // 線の明るさ（芯と、まわりの淡い光）
 float shimLine(float e, float w) {
   return exp(-e * e / (w * w)) + 0.25 * exp(-e / (3.0 * w));
@@ -2189,23 +2450,34 @@ vec3 curtainAir(vec3 o, vec3 d, float tmax, vec2 px) {
   bool above = curtAbove();
   vec3 L = curtL();
   vec3 dd = safeDir(d);
-  vec3 a = (uRoomMin - o) / dd, b = (uRoomMax - o) / dd;
+  // 真上の光で上端を天井より高くしたときは、天井の上まで筋を伸ばす（天井に当たる視線も、その先の上端まで数える。天から降りてくるように見せる演出）
+  float top = above ? max(uRoomMax.y, curtTop()) : uRoomMax.y;
+  if (above && top > uRoomMax.y + 0.01 && d.y > 0.0 && o.y + d.y * tmax > uRoomMin.y + 0.85 * (uRoomMax.y - uRoomMin.y)) tmax = 1e3;
+  vec3 a = (uRoomMin - o) / dd, b = (vec3(uRoomMax.x, top, uRoomMax.z) - o) / dd;
   float t0 = max(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), 0.0);
   float t1 = min(min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)), tmax);
   if (t1 <= t0) return vec3(0.0);
-  float dt = (t1 - t0) / 16.0;
+  int ns = 16;
+  float dt = (t1 - t0) / float(ns);
+  // H の網目に沿った幕は細いので、調べる点の間隔（水平の向き、網目の 1 つ分 = 1）だけ幕をぼかす
+  gCurtBlur = above && uCurtTop.w > 0.5 ? dt * length(d.xz) / uShimShape.x : 0.0;
+  // 上端を天井より高くしたときは、上端の近くで筋を薄くしていく（光が空から現れるように）
+  float fadeLen = top > uRoomMax.y + 0.01 ? max(0.3 * (top - uRoomMin.y), 0.5) : 0.0;
   float j = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
   float sum = 0.0;
   vec3 col = vec3(0.0);
-  for (int i = 0; i < 16; i++) {
+  for (int i = 0; i < 32; i++) {
+    if (i >= ns) break;
     vec3 x = o + d * (t0 + (float(i) + j) * dt);
     float m = curtainMask(x) * (above ? 1.0 : cloudOnly(x));
+    if (fadeLen > 0.0) m *= smoothstep(top, top - fadeLen, x.y);
     if (m > 0.002 && (above ? curtReach(x) : seesOutside(x, uSunDir))) {
       // H と融合するときは、筋の中にも網目の明暗と虹色を通す（床のきらめきの線とつながる光の筋）
       if (uCurtFuse > 0.5) col += m * shimmer(x, vec3(0.0, 1.0, 0.0));
       else sum += m;
     }
   }
+  gCurtBlur = 0.0;
   // 散らし方（ヘニエイ・グリーンスタイン）：g が大きいほど、太陽の側を見たときに明るい
   float g = uCurtLook.y, c = dot(d, L);
   float phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));
@@ -2503,7 +2775,9 @@ vec3 subSample(vec2 q, vec3 ind) {
   float w = 1.0;
   vec3 ind2 = ind;
   vec3 col = vec3(0.0);
+  bool viaGlass = false;
   if (isGlass(f, p)) {
+    viaGlass = true;
     // 表面の形：傾きで面の向きを傾け（映り込みがゆがむ）、透けて見える向きを (n−1)·∇h だけ曲げる（外の景色がゆがむ）。虹がオンなら色ごとに曲げ方を変える
     int gf = dirOf(f); // ガラスの設定は向きの番号ごと（曲面の部屋の開口も）
     vec2 gg; vec3 gH;
@@ -2514,11 +2788,13 @@ vec3 subSample(vec2 q, vec3 ind) {
     vec3 gn = normalize(inwardNormal(f, p) - slope);
     float c = clamp(dot(-d, gn), 0.0, 1.0);
     w = glassFresnel(c);
+    gCloudHQ = true; // ガラス越しに直接見える空：選んだ雲の描き方
     vec3 lt = outsideRadiance(p, normalize(d + 0.5 * slope));
     if (uGlassWaveB[gf].x > 0.0 && uGlassWaveA[gf].x > 0.5) {
       float dd = 0.012 * uGlassWaveB[gf].x * 0.5;
       lt = vec3(outsideRadiance(p, normalize(d + (0.5 - dd) * slope)).r, lt.g, outsideRadiance(p, normalize(d + (0.5 + dd) * slope)).b);
     }
+    gCloudHQ = false;
     col += (1.0 - w) * (lt + nightLights(p, normalize(d + 0.5 * slope))) * glassTint(gf, c);
     vec3 o2 = p + gn * EPS;
     d = reflect(d, gn);
@@ -2531,7 +2807,12 @@ vec3 subSample(vec2 q, vec3 ind) {
     vec2 uv = cc.xy / max(cc.w, 1e-6) * 0.5 + 0.5;
     if (cc.w > 0.0 && all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) ind2 = texture(uAccum, uv).rgb;
   }
-  if (inWindow(f, p)) return col + outsideRadiance(p, d) + nightLights(p, d);
+  if (inWindow(f, p)) {
+    gCloudHQ = !viaGlass; // 窓越しに直接見える空だけ、選んだ雲の描き方（ガラスに映った空は軽い計算）
+    vec3 r = col + outsideRadiance(p, d) + nightLights(p, d);
+    gCloudHQ = false;
+    return r;
+  }
   if (uPoolOn == 1 && f == 3) return col + w * poolRadiance(p, d, ind2);
   vec3 n = inwardNormal(f, p);
   vec3 a = albedo(f, p);
@@ -2541,6 +2822,8 @@ vec3 subSample(vec2 q, vec3 ind) {
 void main() {
   vec2 px = gl_FragCoord.xy;
   gView = true;
+  gCloudDone = false;
+  gJit = fract(sin(dot(px, vec2(41.37, 289.13))) * 24634.6345); // 規則的な模様にならない、画素ごとのずらし
   int fc; vec3 pc, dc;
   bool hitC = primaryHit(px, fc, pc, dc);
   vec3 ind = hitC && !inWindow(fc, pc) ? smoothedIndirect(px, fc, pc) : vec3(0.0);
@@ -2814,7 +3097,7 @@ export class GlRoomRenderer implements RoomRenderer {
       uCausB: { value: causTex(6) },
     };
     const material = (vertexShader: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial =>
-      new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell), depthTest: false, depthWrite: false, uniforms });
+      new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell, core.cloudMethod), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell, core.cloudMethod), depthTest: false, depthWrite: false, uniforms });
     this.traceMat = material(vert, traceFrag, { ...shared, ...causticUniforms, uPrev: { value: this.readT.texture }, ...core.trace });
     this.displayMat = material(vert, displayFrag, {
       ...shared, ...causticUniforms, uAccum: { value: this.readT.texture }, ...core.display,
@@ -2824,7 +3107,7 @@ export class GlRoomRenderer implements RoomRenderer {
     // 光のカーテンの段は、画面に出す段階と同じ値を使う（自分が書く画像は読まない）
     this.curtainMat = material(vert, curtainFrag, { ...this.displayMat.uniforms, uCurtTex: { value: null } });
     const raw = (vertexShader: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): THREE.RawShaderMaterial =>
-      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell), uniforms, side: THREE.DoubleSide });
+      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell, core.cloudMethod), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell, core.cloudMethod), uniforms, side: THREE.DoubleSide });
     // 描く物ごとの値（描く前に書き換える。両方の材質で同じ物を参照する）
     const obj = { uObjModel: { value: new THREE.Matrix4() }, uObjKind: { value: 0 }, uObjSpec: { value: 0 }, uObjTwo: { value: 0 } };
     this.fishMat = raw(fishVert, fishFrag, { ...shared, ...obj, uViewProj: core.display.uViewProj, uFishColor: { value: null } });

@@ -61,6 +61,19 @@
   .room-side { flex: 0 0 380px; width: 380px; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
   #vstatus, #room-status { margin: 0; padding: 14px; min-width: 280px; flex: 1 1 280px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; font: 13px/1.7 ui-monospace, monospace; white-space: pre; }
   .room-ui .lil-gui.root { --width: 380px; }
+  /* パネル（lil-gui）の文字：1 行に収まるときはそのまま、収まらないときだけ折り返す（lil-gui は 1 行に収めて切る作りなので、高さを文字に合わせる）。
+     項目名は、名前の欄（既定の幅）より長ければパネルの 6 割まで広げ、それでも収まらないときに折り返す。
+     lil-gui の CSS は後から読み込まれるので、body を付けて優先させる */
+  body .lil-gui .controller { height: auto; min-height: var(--widget-height); }
+  body .lil-gui .controller > .name { flex: 0 1 auto; min-width: var(--name-width); max-width: 60%; white-space: normal; overflow-wrap: break-word; line-height: 1.35; padding-top: 3px; padding-bottom: 3px; }
+  body .lil-gui .controller.option .display { height: auto; min-height: var(--widget-height); line-height: 1.35; padding-top: 3px; padding-bottom: 3px; white-space: normal; word-break: normal; overflow-wrap: break-word; text-overflow: clip; box-sizing: border-box; }
+  body .lil-gui .controller.option select { top: 0; bottom: 0; height: 100%; }
+  body .lil-gui .title { height: auto; min-height: var(--title-height); line-height: 1.35; padding-top: 4px; padding-bottom: 4px; white-space: normal; overflow-wrap: break-word; }
+  /* ボタン：横いっぱいを使い、収まらないときだけ折り返す。折り返したらボタンの高さも文字に合わせる */
+  body .lil-gui .controller button { height: auto; min-height: var(--widget-height); line-height: 1.35; padding-top: 3px; padding-bottom: 3px; }
+  body .lil-gui .controller button .name { white-space: normal; overflow-wrap: break-word; }
+  /* 表示だけの文字の欄（src/ui/gui-text.ts の wrapText）。入力欄の代わりに、折り返せる箱に出す */
+  body .lil-gui .controller .wrap-text { width: 100%; min-height: var(--widget-height); box-sizing: border-box; padding: 3px var(--input-padding, 4px); line-height: 1.35; color: var(--string-color); white-space: normal; overflow-wrap: break-word; }
   #room-status { min-width: 0; flex: 1 1 auto; min-height: 0; overflow: auto; width: 100%; box-sizing: border-box; white-space: pre-wrap; overflow-wrap: anywhere; }
   /* FPS の色：60 以上は緑、50〜60 は黄、50 未満は赤 */
   #room-status .fps-ok { color: #4ade80; }

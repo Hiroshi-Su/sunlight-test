@@ -185,6 +185,7 @@ const roomUi = mode === 'room'
     fishToJump: () => room?.fishToJump ?? null,
     fishPos: () => room?.fishPos ?? null,
     currentView: () => room?.currentView(),
+    onCloudMethod: rebuildRoom,
   })
   : null;
 if (roomUi) {
@@ -197,6 +198,7 @@ const buildRoom = (view?: RoomView) =>
   createRoomScene(el('roomStage', HTMLDivElement), roomSite.windowSide, roomUi?.room ?? roomEntry.room, roomSite.facingAzimuth, {
     view, gpu: webgpu, resolution: roomUi?.resolution, calibration: roomUi?.calibration, guide: el('roomGuide', HTMLCanvasElement), trails: trailLayer,
     mesh: roomMesh(roomUi?.settings.roomModel ?? 'box'),
+    cloudMethod: roomUi?.settings.cloudMethod ?? 'flat',
   });
 // 保存した視点（「今の設定を既定にする」で保存したマウスの視点）があれば、そこから始める
 if (mode === 'room') { room = buildRoom(roomUi?.savedView); if (roomUi) room.setGuides(roomUi.guides); }

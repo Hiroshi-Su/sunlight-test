@@ -899,34 +899,112 @@ fn cloudSum(q: vec2f, off: vec3f, octaves: i32) -> f32 {
   }
   return s;
 }
-fn cloudDensity(xz: vec2f, octaves: i32) -> f32 {
-  let q = xz * u.uCloudScale;
-  var s = cloudSum(q, u.uCloudOffA, octaves);
-  if (u.uCloudBlend > 0.0) {
-    let w = u.uCloudBlend;
-    s = (s * (1.0 - w) + cloudSum(q, u.uCloudOffB, octaves) * w) / sqrt((1.0 - w) * (1.0 - w) + w * w);
+fn cloudCellHash(c: vec2f) -> vec2f { return fract(sin(vec2f(dot(c, vec2f(127.1, 311.7)), dot(c, vec2f(269.5, 183.3)))) * 43758.5453); }
+// 雲の群れ方の模様：x = まだら、y = かたまり（src/room/gl.ts と同じ）
+fn cloudGroups(q: vec2f, off: vec3f) -> vec2f {
+  let p = q + off.xy;
+  let g = snoise(vec3f(p * 0.22 + vec2f(31.7, 5.3), off.z * 0.25));
+  let c = p * 0.8;
+  let i = floor(c);
+  let f = c - i;
+  var k = 0.0;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let o = vec2f(f32(x), f32(y));
+      let h = cloudCellHash(i + o);
+      let pt = o + 0.2 + 0.6 * h + 0.12 * sin(off.z * 3.0 + 6.2832 * h.yx);
+      let r = 0.22 + 0.45 * fract(h.x * 7.31 + h.y * 3.17);
+      let a = 0.55 + 0.45 * fract(h.x * 13.7 + h.y * 5.93);
+      let dd = length(f - pt) / r;
+      k = max(k, a * (1.0 - dd * dd));
+    }
   }
+  return vec2f(g, k);
+}
+// 雲の模様（雲の量で切り抜く前の値。0.5 前後）
+fn cloudField(q: vec2f, octaves: i32) -> f32 {
+  var s = cloudSum(q, u.uCloudOffA, octaves);
+  let w = u.uCloudBlend;
+  if (w > 0.0) { s = (s * (1.0 - w) + cloudSum(q, u.uCloudOffB, octaves) * w) / sqrt((1.0 - w) * (1.0 - w) + w * w); }
+  var d = 0.5 + 0.5 * s * u.uCloudContrast * (1.0 - 0.35 * u.uCloudGroup.y);
+  if (u.uCloudGroup.x + u.uCloudGroup.y > 0.0) {
+    var e = cloudGroups(q, u.uCloudOffA);
+    if (w > 0.0) { e = mix(e, cloudGroups(q, u.uCloudOffB), w); }
+    d += 0.45 * u.uCloudGroup.x * e.x + 0.55 * u.uCloudGroup.y * (e.y - 0.24);
+  }
+  return d;
+}
+fn cloudDensity(xz: vec2f, octaves: i32) -> f32 {
   // 雲の量でしきい値を決め、それより濃い所を雲にする（量 0 で快晴、1 で全天の雲）。境目は少しぼかす
-  let d = 0.5 + 0.5 * s * u.uCloudContrast;
+  let d = cloudField(xz * u.uCloudScale, octaves);
   let th = 0.8 - 0.6 * u.uCloudAmount;
   return smoothstep(th - 0.12, th + 0.12, d);
 }
 // 日差しが雲を通り抜ける割合
 // ---- I：光のカーテン（src/room/gl.ts と同じ）----
 // 光の出どころを真上の別の光にしたときは、筋は真下へ降り、すき間を伸ばす向きはパネルの「カーテンの向き」。日差し（太陽・月）は I の影響を受けない
+// E・F・G・H・I で使う揺らぎと網目（src/room/gl.ts と同じ。I の真上の光の形にも使う）
+fn orgNoise(q: vec2f, t: f32) -> f32 {
+  let w = q + 0.6 * vec2f(sin(q.y * 1.7 + t * 0.9), sin(q.x * 1.3 - t * 0.7));
+  return 0.5 * sin(w.x * 2.1 + t) + 0.35 * sin(w.y * 2.7 - 1.3 * t + 1.1) + 0.15 * sin((w.x + w.y) * 4.3 + 0.7 * t);
+}
+fn shimHash(c: vec2f) -> vec2f {
+  return fract(sin(vec2f(dot(c, vec2f(127.1, 311.7)), dot(c, vec2f(269.5, 183.3)))) * 43758.5453);
+}
+fn shimCell(x: vec2f, t: f32) -> f32 {
+  let i = floor(x);
+  let f = fract(x);
+  var d1 = 8.0;
+  var d2 = 8.0;
+  for (var b = -1; b <= 1; b++) {
+    for (var a = -1; a <= 1; a++) {
+      let g = vec2f(f32(a), f32(b));
+      let r = g + 0.5 + 0.4 * sin(t + 6.2832 * shimHash(i + g)) - f;
+      let d = dot(r, r);
+      if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) { d2 = d; }
+    }
+  }
+  return sqrt(d2) - sqrt(d1);
+}
 fn curtAbove() -> bool { return u.uCurtSrc.x > 0.5; }
+// H の網目に沿った幕のぼかし・厚み・平均の明るさ（src/room/gl.ts と同じ）
+var<private> gCurtBlur: f32 = 0.0;
+fn curtSheetW() -> vec2f { return vec2f(0.01 + 0.12 * (0.75 - u.uCurtShape.z) / 1.5, 0.03 + 0.4 * u.uCurtShape.w); }
+fn curtSheetAvg() -> f32 {
+  let sw = curtSheetW();
+  return mix(u.uCurtLook.z, 1.0, 0.5 * min(1.0, 2.0 * (sw.x + 0.5 * sw.y)));
+}
+fn curtTop() -> f32 { return u.uCurtTop.x; }
+fn curtSway(p: vec3f) -> f32 {
+  if (!curtAbove() || u.uCurtTop.y <= 0.0) { return 0.0; }
+  let hang = clamp((curtTop() - p.y) / max(curtTop() - u.uRoomMin.y, 0.1), 0.0, 1.0);
+  let ph = u.uCurtTop.z;
+  return u.uCurtTop.y * hang * (0.65 * sin(ph + 0.45 * p.z) + 0.35 * sin(1.63 * ph + 0.9 * p.z + 1.7));
+}
 fn curtL() -> vec3f { return select(u.uSunDir, vec3f(0.0, 1.0, 0.0), curtAbove()); }
 fn curtAz() -> vec2f { return select(normalize(u.uSunDir.xz + vec2f(1e-5, 0.0)), u.uCurtSrc.zw, curtAbove()); }
 fn curtainPlane(p: vec3f) -> vec2f {
   let L = curtL();
   let az = curtAz();
-  let q = p.xz + L.xz * ((u.uRoomMax.y + 20.0 - p.y) / max(L.y, 0.02));
+  var q = p.xz + L.xz * ((u.uRoomMax.y + 20.0 - p.y) / max(L.y, 0.02));
+  q.x += curtSway(p);
   return q - vec2f(-az.y, az.x) * (1.5 * u.uCurtLook.w * u.uCurtShape.x * u.uCurtShape.y);
 }
 fn curtainMask(p: vec3f) -> f32 {
   if (u.uCurtOn < 0.5 || (!curtAbove() && u.uSunDir.y <= 0.02)) { return 1.0; }
-  if (p.x < u.uRoomMin.x - 0.1 || p.x > u.uRoomMax.x + 0.1 || p.z < u.uRoomMin.z - 0.1 || p.z > u.uRoomMax.z + 0.1 || p.y > u.uRoomMax.y + 0.1 || p.y < u.uRoomMin.y - 3.0) { return 1.0; }
+  if (p.x < u.uRoomMin.x - 0.1 || p.x > u.uRoomMax.x + 0.1 || p.z < u.uRoomMin.z - 0.1 || p.z > u.uRoomMax.z + 0.1 || p.y > max(u.uRoomMax.y, select(0.0, curtTop(), curtAbove())) + 0.1 || p.y < u.uRoomMin.y - 3.0) { return 1.0; }
   let q = curtainPlane(p);
+  if (curtAbove() && u.uCurtTop.w > 0.5) {
+    let ts = u.uShimShape.w;
+    var x = q / u.uShimShape.x;
+    x += u.uShimShape.z * vec2f(orgNoise(x * 0.5, ts), orgNoise(x * 0.5 + 7.3, 1.1 * ts));
+    let e = shimCell(x, ts);
+    let sw = curtSheetW();
+    let b = gCurtBlur;
+    let wE = sw.x + 0.5 * sw.y;
+    let sheetOn = smoothstep(-0.15, 0.35, snoise(vec3f(q / (3.0 * u.uShimShape.x), 0.15 * ts)));
+    return mix(u.uCurtLook.z, 1.0, sheetOn * (1.0 - smoothstep(sw.x, sw.x + sw.y + b, e)) * wE / (wE + 0.5 * b));
+  }
   let az = curtAz();
   let uv = vec2f(dot(q, vec2f(-az.y, az.x)) / u.uCurtShape.y, dot(q, az)) / u.uCurtShape.x;
   let t = u.uCurtLook.w;
@@ -1009,9 +1087,186 @@ fn lighthouseIrr(p: vec3f, n: vec3f) -> vec3f {
   if (!seesOutside(p, -w)) { return vec3f(0.0); }
   return u.uLhI * (k * c / d2) * glassSunFactor(p, -w, false);
 }
+// ---- 窓越しに直接見える空の雲（描き方を選べる。src/room/gl.ts と同じ）----
+var<private> gCloudHQ: bool = false;
+var<private> gCloudDone: bool = false;
+var<private> gCloudVal: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
+var<private> gJit: f32 = 0.5;
+// #cloudany
+fn cloudAmbient() -> vec3f { return 0.5 * (u.uSkyTop + u.uSkyBottom); }
+fn cloudHG(c: f32, g: f32) -> f32 { let g2 = g * g; return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5)); }
+fn cloudPhase(c: f32) -> f32 { return min(3.0, 4.0 * PI * (0.7 * cloudHG(c, 0.6) + 0.3 * cloudHG(c, -0.25))); }
+// 雲の塊の模様（ビロウ。src/room/gl.ts と同じ）
+fn cloudLumps(q: vec2f, off: vec3f, cheap: bool) -> f32 {
+  let qq = q + off.xy;
+  var w = vec2f(0.0);
+  if (!cheap) { w = 0.3 * vec2f(snoise(vec3f(qq * 1.7, off.z)), snoise(vec3f(qq * 1.7 + 5.2, off.z))); }
+  var b = 0.0;
+  var a = 0.5;
+  var f = 3.0;
+  var n = 0.0;
+  for (var i = 0; i < 3; i++) {
+    if (cheap && i > 0) { break; }
+    b += a * (1.0 - abs(snoise(vec3f((qq + w) * f, off.z * 1.5 + f32(i) * 3.1))));
+    n += a;
+    f *= 2.1;
+    a *= 0.5;
+  }
+  return b / n;
+}
+// 雲の厚み（0〜1。段階 2）
+fn cloudThick(xz: vec2f, cheap: bool) -> f32 {
+  let q = xz * u.uCloudScale;
+  var oct = 4;
+  if (cheap) { oct = 2; }
+  let d = cloudField(q, oct);
+  var b = cloudLumps(q, u.uCloudOffA, cheap);
+  if (u.uCloudBlend > 0.0) { b = mix(b, cloudLumps(q, u.uCloudOffB, cheap), u.uCloudBlend); }
+  let th = 0.8 - 0.6 * u.uCloudAmount;
+  return clamp((d + 0.28 * (b - 0.65) - th) / 0.3, 0.0, 1.0);
+}
+fn cloudLight(d: vec3f, sunlit: f32, thick: f32) -> vec3f {
+  return u.uSunE * (0.35 * sunlit * cloudPhase(dot(d, u.uSunDir))) + cloudAmbient() * mix(1.05, 0.55, thick);
+}
+// 高い所の筋雲（巻雲）
+fn cloudCirrus(o: vec3f, d: vec3f) -> vec4f {
+  if (u.uCloudVol.w <= 0.0) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  let fade = smoothstep(0.02, 0.25, d.y);
+  let xz = o.xz + d.xz * ((u.uCloudY * 4.0 - o.y) / max(d.y, 1e-3));
+  let q = xz * u.uCloudScale * 0.35 + u.uCloudOffA.xy * 0.5;
+  let z = u.uCloudOffA.z * 0.4;
+  let cirPatch = smoothstep(0.35, 0.8, 0.5 + 0.5 * snoise(vec3f(q * 0.4 + 9.1, z)));
+  if (cirPatch <= 0.0) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  let w = 0.9 * vec2f(snoise(vec3f(q * 0.6, z)), snoise(vec3f(q * 0.6 + 3.3, z)));
+  let r = (q + w) * vec2f(0.7, 4.5);
+  let f = 0.6 * snoise(vec3f(r, z)) + 0.3 * snoise(vec3f(r * vec2f(2.0, 2.5) + 1.7, z)) + 0.1 * snoise(vec3f(r * vec2f(4.0, 6.0) + 3.1, z));
+  let lo = 0.1 + (0.5 - u.uCirrusW) * 0.8;
+  let fib = smoothstep(lo, lo + 0.6 * (0.4 + 1.2 * u.uCirrusW), f) * (0.75 + 0.25 * (1.0 - abs(snoise(vec3f(r * vec2f(1.0, 4.0) + 7.7, z)))));
+  let a = 0.45 * u.uCloudVol.w * cirPatch * fib * fade;
+  let c = max(dot(d, u.uSunDir), 0.0);
+  return vec4f((u.uSunE * (0.25 + 0.6 * pow(c, 4.0)) + 1.1 * cloudAmbient()) * a, 1.0 - a);
+}
+fn cloudOver(front: vec4f, back: vec4f) -> vec4f { return vec4f(back.rgb * front.a + front.rgb, back.a * front.a); }
+// #end
+
+// #cloudlit
+// 段階 2：2D の雲＋光のふり
+fn cloudLit(o: vec3f, d: vec3f) -> vec4f {
+  let fade = smoothstep(0.02, 0.2, d.y);
+  let xz = o.xz + d.xz * ((u.uCloudY - o.y) / max(d.y, 1e-3));
+  let th0 = cloudThick(xz, false);
+  let a = u.uCloudOpacity * smoothstep(0.0, 0.45, th0) * fade;
+  let sd = u.uSunDir.xz / max(length(u.uSunDir.xz), 1e-3);
+  let e = (0.04 + 0.06 * length(u.uSunDir.xz)) / u.uCloudScale;
+  let od = 0.6 * th0 + cloudThick(xz + sd * e, true) + 0.5 * cloudThick(xz + sd * (2.0 * e), true);
+  let low = vec4f(cloudLight(d, exp(-2.0 * od), th0) * a, 1.0 - a);
+  return cloudOver(low, cloudCirrus(o, d));
+}
+// #end
+
+// #cloudvol
+// 段階 3〜5：立体の雲（src/room/gl.ts と同じ。ゲームの作り方：天気の地図 → 種類ごとの高さの形 → Perlin-Worley → 広がりで削る → 細かい模様で縁を崩す）
+fn cloudRemap(v: f32, lo: f32, hi: f32, a: f32, b: f32) -> f32 { return a + (v - lo) / max(hi - lo, 1e-4) * (b - a); }
+fn cloudDen(p: vec3f, cheap: bool, detail: bool) -> f32 {
+  let h = (p.y - u.uCloudY) / u.uCloudVol.x;
+  if (h <= 0.0 || h >= 1.0) { return 0.0; }
+  let q = p.xz * u.uCloudScale;
+  var oct = 3;
+  if (cheap) { oct = 2; }
+  let th = 0.8 - 0.6 * u.uCloudAmount;
+  let cov = smoothstep(th - 0.12, th + 0.15, cloudField(q, oct));
+  if (cov <= 0.001) { return 0.0; }
+  let ctype = smoothstep(-0.5, 0.5, snoise(vec3f(q * 0.35 + u.uCloudOffA.xy * 0.35 + 11.3, u.uCloudOffA.z * 0.3)));
+  let strat = smoothstep(0.0, 0.05, h) * (1.0 - smoothstep(0.12, 0.3, h));
+  let cumu = smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(0.4, 0.95, h));
+  let hg = mix(strat, cumu, ctype);
+  let worley = cloudLumps(q * 1.3, u.uCloudOffA, cheap);
+  var poct = 2;
+  if (cheap) { poct = 1; }
+  let perlin = 0.5 + 0.5 * cloudSum(q * 2.0 + 3.7, u.uCloudOffA, poct);
+  let shape = clamp(cloudRemap(perlin, worley - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
+  var den = clamp(cloudRemap(shape * hg, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0) * cov;
+  if (detail && den > 0.0) {
+    let f = vec3f(q * 7.0 + u.uCloudOffA.xy * 7.0, h * 4.0 + u.uCloudOffA.z * 2.0);
+    var hf = 0.65 * (1.0 - abs(snoise(f))) + 0.35 * (1.0 - abs(snoise(f * 2.3 + 1.7)));
+    hf = mix(1.0 - hf, hf, clamp(h * 6.0, 0.0, 1.0));
+    den = clamp(cloudRemap(den, hf * 0.55 * u.uCloudVol.z, 1.0, 0.0, 1.0), 0.0, 1.0);
+  }
+  return den;
+}
+fn cloudVolume(o: vec3f, d: vec3f) -> vec4f {
+  let mode = i32(u.uCloudMode + 0.5);
+  let fade = smoothstep(0.02, 0.2, d.y) * u.uCloudOpacity;
+  let ta = max((u.uCloudY - o.y) / d.y, 0.0);
+  let tb = (u.uCloudY + u.uCloudVol.x - o.y) / d.y;
+  let cir = cloudCirrus(o, d);
+  if (tb <= ta) { return cir; }
+  let len = min(tb - ta, u.uCloudVol.x * 4.0);
+  var n = i32(u.uCloudVol.y + 0.5);
+  var nl = 4;
+  var lmul = 0.18;
+  if (mode == 2) { n = 12; nl = 2; lmul = 0.3; }
+  let detail = mode >= 3;
+  let dt = len / f32(n);
+  let K = 0.035;
+  let cosT = dot(d, u.uSunDir);
+  let lstep = u.uCloudVol.x * lmul;
+  let pw = 0.5 * (1.0 - max(cosT, 0.0));
+  var L = vec3f(0.0);
+  var T = 1.0;
+  for (var i = 0; i < 64; i++) {
+    if (i >= n) { break; }
+    let p = o + d * (ta + (f32(i) + gJit) * dt);
+    let den = cloudDen(p, false, detail);
+    if (den < 0.003) { continue; }
+    var od = 0.0;
+    for (var k = 0; k < 4; k++) {
+      if (k >= nl) { break; }
+      od += cloudDen(p + u.uSunDir * ((f32(k) + 0.5) * lstep), true, false);
+    }
+    od *= K * lstep;
+    let hgt = (p.y - u.uCloudY) / u.uCloudVol.x;
+    let powder = 1.0 - exp(-2.0 * od - den * 0.5);
+    var Ls: vec3f;
+    if (mode == 4) {
+      var sum = 0.0;
+      var a = 1.0;
+      var b = 1.0;
+      var c = 1.0;
+      for (var j = 0; j < 3; j++) {
+        sum += a * exp(-od * b) * cloudPhase(cosT * c);
+        a *= 0.5; b *= 0.4; c *= 0.6;
+      }
+      Ls = u.uSunE * (0.35 * sum * mix(1.0, powder, pw)) + cloudAmbient() * (0.55 + 0.5 * hgt);
+    } else {
+      Ls = u.uSunE * (0.35 * exp(-od) * cloudPhase(cosT) * mix(1.0, powder, pw)) + cloudAmbient() * (0.5 + 0.5 * hgt);
+    }
+    let dT = exp(-K * den * dt);
+    L += T * Ls * (1.0 - dT);
+    T *= dT;
+    if (T < 0.02) { break; }
+  }
+  return cloudOver(vec4f(L * fade, mix(1.0, T, fade)), cir);
+}
+// #end
+
 fn cloudySky(o: vec3f, d: vec3f) -> vec3f {
   let sky = skyRadiance(d) + lighthouseSky(o, d, 1e9);
   if (u.uCloudOn < 0.5 || d.y <= 0.0) { return sky; }
+  // 窓越しに直接見える空：選んだ描き方（1 画素に 1 回だけ求める）
+  if (gCloudHQ && u.uCloudMode > 0.5) {
+    // 選んだ描き方のコードだけをシェーダーに入れる（src/room/gl.ts と同じ）
+    if (!gCloudDone) {
+      // #cloudlit
+      gCloudVal = cloudLit(o, d);
+      // #end
+      // #cloudvol
+      gCloudVal = cloudVolume(o, d);
+      // #end
+      gCloudDone = true;
+    }
+    return sky * gCloudVal.a + gCloudVal.rgb;
+  }
   let t = (u.uCloudY - o.y) / max(d.y, 1e-3);
   let dens = cloudDensity(o.xz + d.xz * t, 5);
   let alpha = u.uCloudOpacity * dens * smoothstep(0.02, 0.2, d.y);
@@ -1204,7 +1459,10 @@ fn seaRadiance(o: vec3f, d: vec3f) -> vec3f {
   let sh = normalize(u.uSunDir.xz + 1e-6);
   let toward = pow(0.5 + 0.5 * dot(dh, sh), 4.0);
   let body = u.uSeaBody + u.uSunE * (vec3f(0.02, 0.09, 0.07) * (u.uSeaLook.y * crest * (0.25 + toward) * max(u.uSunDir.y, 0.0)));
+  let hq = gCloudHQ;
+  gCloudHQ = false; // 海に映る空は、どの雲の描き方でも軽い計算
   var c = F * cloudySky(x, r) + u.uSeaGlintE * (seaGlint(n, v, u.uSeaLook.x + sw.w) * glintTrans(x)) + (1.0 - F) * body;
+  gCloudHQ = hq;
   // 灯台の光が当たっている海面のきらめき（帯がこちらを向いたときは、灯火から手前へ光の道ができる）
   if (u.uLhOn > 0.0) {
     let lv = u.uLhPos - x;
@@ -1257,6 +1515,10 @@ fn seesOutside(p: vec3f, l: vec3f) -> bool {
 // I を真上の別の光にしたとき：点 p に真上から光が届くか（すり抜けるなら天井・壁があっても届く。窓・ガラスを通る所だけなら、真上に外が見えるか）
 fn curtReach(p: vec3f) -> bool { return u.uCurtSrc.y > 0.5 || seesOutside(p, vec3f(0.0, 1.0, 0.0)); }
 // I を真上の別の光にしたとき、面の点 p（向き n）が受ける光（src/room/gl.ts と同じ）
+fn curtainLightAvg(p: vec3f, n: vec3f) -> vec3f {
+  if (u.uCurtOn < 0.5 || n.y <= 0.0 || !curtReach(p)) { return vec3f(0.0); }
+  return u.uCurtE * (select(curtSheetAvg(), 1.0, u.uCurtFuse > 1.5) * n.y);
+}
 fn curtainLightBase(p: vec3f, n: vec3f) -> vec3f {
   if (u.uCurtOn < 0.5 || !curtAbove() || n.y <= 0.0) { return vec3f(0.0); }
   let m = select(curtainMask(p), 1.0, u.uCurtFuse > 1.5);
@@ -1619,7 +1881,9 @@ fn skyBsdf(n: vec3f, d: vec3f, t: f32, k: i32) -> vec3f {
 }
 
 fn sunIrradiance(p: vec3f, n: vec3f) -> vec3f {
-  let cl = curtainLightBase(p, n); // I を真上の別の光にしたときの光（照り返しにも入れる。きらめきの網目は省く）
+  // I を真上の別の光にしたときの光。H の網目に沿った幕は、照り返しでは平均の明るさにする（src/room/gl.ts と同じ）
+  var cl: vec3f;
+  if (u.uCurtTop.w > 0.5 && curtAbove()) { cl = curtainLightAvg(p, n); } else { cl = curtainLightBase(p, n); }
   if (u.uSunE.x + u.uSunE.y + u.uSunE.z <= 0.0) { return cl; }
   let r1 = rnd();
   let r2 = rnd();
@@ -1940,10 +2204,6 @@ fn patternLight(p: vec3f, n: vec3f) -> vec3f {
 }
 
 // ---- E・F・G 共通：有機的な縁（src/room/gl.ts と同じ）----
-fn orgNoise(q: vec2f, t: f32) -> f32 {
-  let w = q + 0.6 * vec2f(sin(q.y * 1.7 + t * 0.9), sin(q.x * 1.3 - t * 0.7));
-  return 0.5 * sin(w.x * 2.1 + t) + 0.35 * sin(w.y * 2.7 - 1.3 * t + 1.1) + 0.15 * sin((w.x + w.y) * 4.3 + 0.7 * t);
-}
 fn pastelTint(q: vec2f, t: f32, amt: f32) -> vec3f {
   let h = spectrumPure(fract(0.5 + 0.6 * orgNoise(q, t)));
   return vec3f(1.0) + amt * 0.6 * (h / max(dot(h, vec3f(1.0 / 3.0)), 1e-3) - vec3f(1.0));
@@ -1995,24 +2255,6 @@ fn organicSun(p: vec3f, n: vec3f) -> vec3f {
   return u.uSunE * (cl * cloudTrans(p)) * m;
 }
 // H：水のきらめき（src/room/gl.ts と同じ）
-fn shimHash(c: vec2f) -> vec2f {
-  return fract(sin(vec2f(dot(c, vec2f(127.1, 311.7)), dot(c, vec2f(269.5, 183.3)))) * 43758.5453);
-}
-fn shimCell(x: vec2f, t: f32) -> f32 {
-  let i = floor(x);
-  let f = fract(x);
-  var d1 = 8.0;
-  var d2 = 8.0;
-  for (var b = -1; b <= 1; b++) {
-    for (var a = -1; a <= 1; a++) {
-      let g = vec2f(f32(a), f32(b));
-      let r = g + 0.5 + 0.4 * sin(t + 6.2832 * shimHash(i + g)) - f;
-      let d = dot(r, r);
-      if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) { d2 = d; }
-    }
-  }
-  return sqrt(d2) - sqrt(d1);
-}
 fn shimLine(e: f32, w: f32) -> f32 {
   return exp(-e * e / (w * w)) + 0.25 * exp(-e / (3.0 * w));
 }
@@ -2073,29 +2315,39 @@ fn curtainBottom(b: vec3f) -> vec3f {
 }
 
 // I：視線で空気が散らして目に届く日差し（光のカーテンの筋。src/room/gl.ts と同じ）
-fn curtainAir(o: vec3f, d: vec3f, tmax: f32, px: vec2f) -> vec3f {
+fn curtainAir(o: vec3f, d: vec3f, tmax0: f32, px: vec2f) -> vec3f {
   if (u.uCurtOn < 0.5 || u.uCurtLook.x <= 0.0 || (!curtAbove() && u.uSunDir.y <= 0.02)) { return vec3f(0.0); }
   let above = curtAbove();
   let L = curtL();
   let dd = safeDir(d);
+  let top = select(u.uRoomMax.y, max(u.uRoomMax.y, curtTop()), above);
+  var tmax = tmax0;
+  if (above && top > u.uRoomMax.y + 0.01 && d.y > 0.0 && o.y + d.y * tmax > u.uRoomMin.y + 0.85 * (u.uRoomMax.y - u.uRoomMin.y)) { tmax = 1e3; }
   let a = (u.uRoomMin - o) / dd;
-  let b = (u.uRoomMax - o) / dd;
+  let b = (vec3f(u.uRoomMax.x, top, u.uRoomMax.z) - o) / dd;
   let t0 = max(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), 0.0);
   let t1 = min(min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)), tmax);
   if (t1 <= t0) { return vec3f(0.0); }
-  let dt = (t1 - t0) / 16.0;
+  let ns = 16;
+  let dt = (t1 - t0) / f32(ns);
+  gCurtBlur = select(0.0, dt * length(d.xz) / u.uShimShape.x, above && u.uCurtTop.w > 0.5);
+  var fadeLen = 0.0;
+  if (top > u.uRoomMax.y + 0.01) { fadeLen = max(0.3 * (top - u.uRoomMin.y), 0.5); }
   let j = fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715))));
   var sum = 0.0;
   var col = vec3f(0.0);
-  for (var i = 0; i < 16; i++) {
+  for (var i = 0; i < 32; i++) {
+    if (i >= ns) { break; }
     let x = o + d * (t0 + (f32(i) + j) * dt);
-    let m = curtainMask(x) * select(cloudOnly(x), 1.0, above);
+    var m = curtainMask(x) * select(cloudOnly(x), 1.0, above);
+    if (fadeLen > 0.0) { m *= smoothstep(top, top - fadeLen, x.y); }
     var reach = false;
     if (m > 0.002) { reach = select(seesOutside(x, u.uSunDir), curtReach(x), above); }
     if (reach) {
       if (u.uCurtFuse > 0.5) { col += m * shimmer(x, vec3f(0.0, 1.0, 0.0)); } else { sum += m; }
     }
   }
+  gCurtBlur = 0.0;
   let g = u.uCurtLook.y;
   let c = dot(d, L);
   let phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));
@@ -2384,18 +2636,22 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
   var w = 1.0;
   var ind2 = ind;
   var col = vec3f(0.0);
+  var viaGlass = false;
   if (isGlass(f, p)) {
+    viaGlass = true;
     let gf = dirOf(f); // ガラスの設定は向きの番号ごと（曲面の部屋の開口も）
     let gw = glassWaves(gf, glassUV(gf, p));
     let slope = gw.g.x * glassTu(gf) + gw.g.y * glassTv(gf);
     let gn = normalize(inwardNormal(f, p) - slope);
     let c = clamp(dot(-d, gn), 0.0, 1.0);
     w = glassFresnel(c);
+    gCloudHQ = true; // ガラス越しに直接見える空：選んだ雲の描き方
     var lt = outsideRadiance(p, normalize(d + 0.5 * slope));
     if (u.uGlassWaveB[gf].x > 0.0 && u.uGlassWaveA[gf].x > 0.5) {
       let dd = 0.012 * u.uGlassWaveB[gf].x * 0.5;
       lt = vec3f(outsideRadiance(p, normalize(d + (0.5 - dd) * slope)).r, lt.g, outsideRadiance(p, normalize(d + (0.5 + dd) * slope)).b);
     }
+    gCloudHQ = false;
     col += (1.0 - w) * (lt + nightLights(p, normalize(d + 0.5 * slope))) * glassTint(gf, c);
     let o2 = p + gn * EPS;
     d = reflect(d, gn);
@@ -2408,7 +2664,12 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
     let uv = cc.xy / max(cc.w, 1e-6) * 0.5 + 0.5;
     if (cc.w > 0.0 && all(uv > vec2f(0.0)) && all(uv < vec2f(1.0))) { ind2 = accumAt(uv * u.uRes); }
   }
-  if (inWindow(f, p)) { return col + outsideRadiance(p, d) + nightLights(p, d); }
+  if (inWindow(f, p)) {
+    gCloudHQ = !viaGlass; // 窓越しに直接見える空だけ、選んだ雲の描き方（ガラスに映った空は軽い計算）
+    let r = col + outsideRadiance(p, d) + nightLights(p, d);
+    gCloudHQ = false;
+    return r;
+  }
   if (u.uPoolOn > 0.5 && f == 3) { return col + w * poolRadiance(p, d, ind2); }
   let n = inwardNormal(f, p);
   let a = albedo(f, p);
@@ -2418,6 +2679,8 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let px = vec2f(pos.x, u.uRes.y - pos.y); // WebGL の gl_FragCoord と同じ
   gView = true;
+  gCloudDone = false;
+  gJit = fract(sin(dot(px, vec2f(41.37, 289.13))) * 24634.6345);
   let hc = primaryHit(px);
   // スクリーンの映像を読むぼかしの段は、隣の画素との差から決める（WGSL では分岐の中で求められないので、先に求めておく）
   let st = screenUV(hc.p);
@@ -2731,7 +2994,7 @@ export class GpuRoomRenderer implements RoomRenderer {
     this.objBuffer = device.createBuffer({ size: this.objData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, label: 'room-objects' });
     this.fishShadow = device.createTexture({ size: [FISH_SHADOW_SIZE, FISH_SHADOW_SIZE], format: 'r8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-fish-shadow' });
     const fullscreen = (code: string, format: GPUTextureFormat, label: string, extra: GPUBindGroupLayout[] = []): GPURenderPipeline => {
-      const module = device.createShaderModule({ code: shapeVariant(head + code, core.shapes, core.shell), label });
+      const module = device.createShaderModule({ code: shapeVariant(head + code, core.shapes, core.shell, core.cloudMethod), label });
       return device.createRenderPipeline({
         label,
         layout: device.createPipelineLayout({ bindGroupLayouts: [this.mainLayout, ...extra] }),
@@ -2742,7 +3005,7 @@ export class GpuRoomRenderer implements RoomRenderer {
     this.tracePipeline = fullscreen(traceShader, ACCUM, 'room-trace');
     this.displayPipeline = fullscreen(displayShader, gpu.format, 'room-display', [this.fishSampleLayout]);
     this.curtainPipeline = fullscreen(curtainShader, CURTAIN, 'room-curtain');
-    const fmodule = device.createShaderModule({ code: shapeVariant(head + fishShader, core.shapes, core.shell), label: 'room-fish' });
+    const fmodule = device.createShaderModule({ code: shapeVariant(head + fishShader, core.shapes, core.shell, core.cloudMethod), label: 'room-fish' });
     const fishBuffers: GPUVertexBufferLayout[] = [
       { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
       { arrayStride: 12, attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }] },
@@ -2772,7 +3035,7 @@ export class GpuRoomRenderer implements RoomRenderer {
     const causticLayout1 = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: CAUSTIC_PASS_BYTES } }],
     });
-    const cmodule = device.createShaderModule({ code: shapeVariant(head + causticShader, core.shapes, core.shell), label: 'room-caustic' });
+    const cmodule = device.createShaderModule({ code: shapeVariant(head + causticShader, core.shapes, core.shell, core.cloudMethod), label: 'room-caustic' });
     const add: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one', operation: 'add' };
     this.causticPipeline = device.createRenderPipeline({
       label: 'room-caustic',

@@ -6,7 +6,7 @@ import { type WindowSide, wallWindowSide } from '../config.ts';
 import { type RGB, kelvinToRgb } from '../palette.ts';
 import { DriftBlend } from '../scenes/shader.ts';
 import { SUN_ANGULAR_RADIUS_DEG, directSunFactor, skyBrightness } from './daylight.ts';
-import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, GLASS_FACES, GLASS_FACE_INDEX, GLASS_SURFACES, type GlassSpec, TEX_SURFACES, MAX_TEX_PARTS, moonLightCurve, moonPhaseBrightness, moonSkyCurve, PRISM_PATTERNS, type OrganicLook, type PrismMotion, type RoomGeometry, type RoomInput, type RoomRenderSettings, type RoomScreenImage, type SpotLight, cloudFlowDir, acesInverse, effectiveSeaLevel, poolSeaMask, lighthouseProfile, lighthouseWeight, moonDirection, moonWeight, spotPose, starAxes, starWeight, spotWeight, toThree, windowRect } from './model.ts';
+import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, GLASS_FACES, GLASS_FACE_INDEX, GLASS_SURFACES, type GlassSpec, TEX_SURFACES, MAX_TEX_PARTS, CLOUD_METHODS, type CloudMethod, moonLightCurve, moonPhaseBrightness, moonSkyCurve, PRISM_PATTERNS, type OrganicLook, type PrismMotion, type RoomGeometry, type RoomInput, type RoomRenderSettings, type RoomScreenImage, type SpotLight, cloudFlowDir, acesInverse, effectiveSeaLevel, poolSeaMask, lighthouseProfile, lighthouseWeight, moonDirection, moonWeight, spotPose, starAxes, starWeight, spotWeight, toThree, windowRect } from './model.ts';
 import { MAX_FILLETS, MAX_ROOM_PRIMS, type RoomMesh, type RoomPrim, type Vec3 } from './step.ts';
 import { MAX_SHELL_COLUMNS, MAX_SHELL_HOLES } from './step-shell.ts';
 import { MAX_TEXTURES, type TexturePixels, texturePixels } from './textures.ts';
@@ -160,8 +160,11 @@ export interface TextureSet {
 /** I：光のカーテンの筋を求める画像を、画面の縦横何分の 1 にするか（画素の数は 2 乗分の 1） */
 export const CURTAIN_DIV = 4;
 
-export function shapeVariant(src: string, on: boolean, shell = false): string {
-  return src.replace(/^[ \t]*\/\/ #(shapes|noshapes|shell|noshell)\n([\s\S]*?)^[ \t]*\/\/ #end\n/gm, (_m, kind: string, body: string) => {
+export function shapeVariant(src: string, on: boolean, shell = false, cloud: CloudMethod = 'flat'): string {
+  return src.replace(/^[ \t]*\/\/ #(shapes|noshapes|shell|noshell|cloudany|cloudlit|cloudvol)\n([\s\S]*?)^[ \t]*\/\/ #end\n/gm, (_m, kind: string, body: string) => {
+    // 窓越しに見える空の雲の描き方：選んだものだけ入れる（「// #cloudlit」など。volume と volumeMS は同じコード）
+    if (kind === 'cloudany') return cloud !== 'flat' ? body : '';
+    if (kind.startsWith('cloud')) return kind === (cloud === 'lit' ? 'cloudlit' : cloud === 'relief' || cloud.startsWith('volume') ? 'cloudvol' : '') ? body : '';
     const v = kind.endsWith('shapes') ? on : shell;
     return (kind.startsWith('no') ? !v : v) ? body : '';
   });
@@ -179,6 +182,8 @@ export class RoomCore {
   shapes = false;
   /** 曲面の部屋か（シェーダーに曲面の部屋の計算（「// #shell」〜「// #end」）を入れるか。setMesh で決まる） */
   shell = false;
+  /** 窓越しに見える空の雲の描き方（シェーダーに入れる描き方のコード。描く道具を作る前に決める。変えたら部屋を作り直す） */
+  cloudMethod: CloudMethod = 'flat';
   /** プリズムが回る角度の進み（ラジアン） */
   private prismPhase = 0;
   /** 風で揺れるときの揺れの進み（ラジアン。風が強いほど速く進む） */
@@ -188,6 +193,7 @@ export class RoomCore {
   private blobPhase = 0;
   private shimPhase = 0;
   private curtainPhase = 0;
+  private swayPhase = 0;
   /** 窓の外の海の波のスペクトル（FFT の海。風速・向き・高さが変わったときだけ作り直す。version が変わったら GPU に送り直す） */
   ocean: { spectrum: OceanSpectrum; version: number; key: string } | null = null;
   /** 海面を作る時刻（秒、実際の時間） */
@@ -341,6 +347,11 @@ export class RoomCore {
       uCloudAmount: { value: 0.45 },
       uCloudContrast: { value: CLOUD_CONTRAST },
       uCloudOpacity: { value: 0.8 },
+      uCurtTop: { value: new THREE.Vector4(3, 0.35, 0, 1) },            // I：真上の光の上端の高さ・左右の揺れ幅・揺れの進み・形
+      uCloudGroup: { value: new THREE.Vector2(0.5, 0.5) },          // 雲の群れ方：まだら・かたまり（0〜1）
+      uCirrusW: { value: 0.5 },                                      // 高い所の筋雲の筋の太さ（0 = 細い・1 = 太い）
+      uCloudMode: { value: 0 },                                      // 窓越しに見える空の雲の描き方（0 = 2D、1 = 光のふり、2 = 粒、3 = ボリューム、4 = ボリューム＋多重散乱）
+      uCloudVol: { value: new THREE.Vector4(800, 24, 0.5, 0.5) },      // 雲の層の厚さ（m）・ボリュームの歩数・細かい模様の強さ・高い所の筋雲の濃さ
       uGlintCloud: { value: 1 },                                   // 海・水盤に映るきらめきを雲で弱める度合い（0 で弱めない）
       uCloudOffA: { value: new THREE.Vector3() },
       uCloudOffB: { value: new THREE.Vector3() },
@@ -933,6 +944,10 @@ export class RoomCore {
     const above = cu.source === 'above';
     const ca = cu.aboveAngleDeg * deg;
     s.uCurtSrc.value.set(above ? 1 : 0, cu.aboveThrough ? 1 : 0, Math.cos(ca), -Math.sin(ca));
+    // 真上の光の上端の高さ・左右の揺れ・形
+    this.swayPhase = (this.swayPhase + dt * Math.max(0, cu.swaySpeed ?? 0.5)) % (Math.PI * 2000);
+    const topM = cu.topM ?? 0;
+    s.uCurtTop.value.set(topM > 0 ? s.uRoomMin.value.y + topM : s.uRoomMax.value.y, Math.max(0, cu.swayM ?? 0.35), this.swayPhase, (cu.aboveShape ?? 'shimmer') === 'shimmer' ? 1 : 0);
     s.uCurtE.value.copy(linear(hexToRgb(cu.aboveColor))).multiplyScalar(above ? SUN_SCALE * Math.max(0, cu.aboveStrength) : 0);
     s.uPrismFadeM.value = PRISM_EDGE_FADE_M;
     s.uCloudOn.value = cloudsOn ? 1 : 0;
@@ -941,6 +956,11 @@ export class RoomCore {
     s.uCloudScale.value = scale;
     s.uCloudAmount.value = settings.cloudAmount;
     s.uCloudOpacity.value = settings.cloudOpacity;
+    // 窓越しに直接見える空の雲の描き方と、層の厚さ・歩数・細かい模様の強さ
+    s.uCloudGroup.value.set(Math.min(1, Math.max(0, settings.cloudPatchy ?? 0.5)), Math.min(1, Math.max(0, settings.cloudClump ?? 0.5)));
+    s.uCirrusW.value = Math.min(1, Math.max(0, settings.cloudCirrusWidth ?? 0.5));
+    s.uCloudMode.value = Math.max(0, CLOUD_METHODS.indexOf(settings.cloudMethod ?? 'flat'));
+    s.uCloudVol.value.set(Math.max(50, settings.cloudThickM ?? 800), Math.min(64, Math.max(4, Math.round(settings.cloudSteps ?? 24))), Math.min(1, Math.max(0, settings.cloudDetail ?? 0.5)), Math.min(1, Math.max(0, settings.cloudCirrus ?? 0.5)));
     s.uGlintCloud.value = settings.glintCloud ? settings.glintCloudK : 0;
     s.uCloudOffA.value.copy(this.cloudDrift.a);
     s.uCloudOffB.value.copy(this.cloudDrift.b);
