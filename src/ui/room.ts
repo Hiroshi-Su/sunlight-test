@@ -6,7 +6,7 @@ import type { Clock } from '../clock.ts';
 import { mountCalibMode } from './calib-mode.ts';
 import { WINDOW_SIDES, WINDOW_SIDE_LABEL, type WindowSide } from '../config.ts';
 import { PALETTE_KELVIN_ALTS, PALETTE_SKY_ALTS, type PaletteTable, defaultPalette, kelvinAt, setPalette } from '../palette.ts';
-import { EXHIBIT_SIZE, type GuideOptions, LIGHT_KINDS, type LightKind, MAX_BLOBS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_PRISMS, type MoonSettings, type OrganicLook, PRISM_MOTIONS, PRISM_PATTERNS, type Openings, WINDOW_TOPS, type WindowTop, ROUND_OPENS, GLASS_FACES, GLASS_KINDS, GLASS_SURFACES, type GlassFace, TEX_SURFACES, type TexSurface, type SurfaceTexture, MAX_TEX_PARTS, CLOUD_METHODS, type CloudMethod, type GlassKind, type GlassSpec, type GlassSurface, LIGHTHOUSE_DEFAULTS, LIGHTHOUSE_MODES, STAR_DEFAULTS, starWeight, SKY_LOOKS, type SkyLook, SEA_HORIZONS, type SeaHorizon, POOL_SEAS, type PoolSea, PERF_DEFAULTS, type PerfSettings, type LighthouseMode, lighthouseWeight, MOON_MODES, MOON_PHASE_PREVIEWS, SEA_WAVES, type SeaWaves, SHIMMER_ANCHORS, SHIMMER_COLOR_MODES, CURTAIN_FUSES, CURTAIN_SOURCES, CURTAIN_SHAPES, type PrismMotion, type PrismPattern, type PrismSettings, SPOT_MODES, TRAIL_COLOR_MODES, type TrailSettings, type RoomGeometry, type RoomOutput, type RoomRenderSettings, type RoomResolution, type SpotLight, type SpotMode, type SpotSettings, type ViewCalibration, type WindowGeometry, type RoomView, defaultCalibration } from '../room/scene.ts';
+import { EXHIBIT_SIZE, type GuideOptions, LIGHT_KINDS, type LightKind, MAX_BLOBS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_PRISMS, type MoonSettings, type OrganicLook, PRISM_MOTIONS, PRISM_PATTERNS, type Openings, WINDOW_TOPS, type WindowTop, ROUND_OPENS, GLASS_FACES, GLASS_KINDS, GLASS_SURFACES, type GlassFace, TEX_SURFACES, type TexSurface, type SurfaceTexture, MAX_TEX_PARTS, CLOUD_METHODS, type CloudMethod, type GlassKind, type GlassSpec, type GlassSurface, LIGHTHOUSE_DEFAULTS, LIGHTHOUSE_MODES, STAR_DEFAULTS, starWeight, SKY_LOOKS, type SkyLook, SEA_HORIZONS, type SeaHorizon, POOL_SEAS, type PoolSea, PERF_DEFAULTS, type PerfSettings, type LighthouseMode, lighthouseWeight, MOON_MODES, MOON_PHASE_PREVIEWS, SEA_WAVES, type SeaWaves, SHIMMER_ANCHORS, SHIMMER_COLOR_MODES, CURTAIN_FUSES, CURTAIN_SOURCES, CURTAIN_SHAPES, DEBUG_VIEWS, type DebugView, type PrismMotion, type PrismPattern, type PrismSettings, SPOT_MODES, TRAIL_COLOR_MODES, type TrailSettings, type RoomGeometry, type RoomOutput, type RoomRenderSettings, type RoomResolution, type SpotLight, type SpotMode, type SpotSettings, type ViewCalibration, type WindowGeometry, type RoomView, defaultCalibration } from '../room/scene.ts';
 import { SCENES, findScene } from '../scenes/index.ts';
 import type { SceneDef } from '../scenes/types.ts';
 import type { SolarState } from '../solar.ts';
@@ -225,6 +225,7 @@ export function mountRoomUi(
   gui.add({ run: doSave }, 'run').name('今の設定を既定にする（視点も保存。config/room.json）');
   wrapText(gui.add(saveState, 'text').name('保存').disable().listen());
 
+
   // 窓：左の壁・右の壁（どちらも壁いっぱい）はそれぞれあり・なし、天井はなし・天井いっぱい・天窓（天井の一部）のどれか。いくつでも組み合わせられる。
   // 計算の上では、1 つ目の窓（左 > 右）と天井の窓で表し、残りの壁の窓は面ぜんたいを開ける（core.ts の uOpenMask）。
   // URL：?open=left,right,skylight（left・right と、full か skylight を並べる）。前の ?window=left / right / ceiling / skylight / ceiling-left も使える
@@ -327,6 +328,10 @@ export function mountRoomUi(
     // ?cirrusWidth=0.1 などで、高い所の筋雲の筋の太さを選んで開く（0 = 細い・1 = 太い）
     ...(q.has('cirrusWidth') ? { cloudCirrusWidth: Math.min(1, Math.max(0, Number(q.get('cirrusWidth')) || 0)) } : {}),
     // ?glintCloud=0 で、海・水盤に映るきらめきを雲で弱めない。?glintCloud=0.5 で弱まり方を半分に
+    // ?debug=reflect（ガラスに映る視線の行き先）・?debug=through（窓・ガラスを通る視線の行き先）で、構造を見る塗り分けで開く
+    debugView: oneOf(q.get('debug') ?? 'off', DEBUG_VIEWS, 'off'),
+    // ?debugSky=1 で、太陽と月の通り道・高度と方位の目盛りを重ねて開く
+    debugSky: q.get('debugSky') === '1',
     glintCloud: q.has('glintCloud') ? q.get('glintCloud') !== '0' : r0.glintCloud,
     glintCloudK: q.has('glintCloud') && Number(q.get('glintCloud')) > 0 && Number(q.get('glintCloud')) < 1 ? Number(q.get('glintCloud')) : r0.glintCloudK,
     screen: q.has('screen') ? q.get('screen') !== '0' : r0.screen,
@@ -437,6 +442,20 @@ export function mountRoomUi(
   );
   showShape();
   fit();
+  // 構造を見る（デバッグ）：視線が最後にどこへ行くかを色で塗り分ける（光の計算はしない。保存しない）。?debug=reflect / through
+  const fdbg = gui.addFolder('構造を見る（デバッグ）');
+  const dbgLegend = { text: '' };
+  const DEBUG_LEGEND: Record<DebugView, string> = {
+    off: '',
+    reflect: 'ガラスの所に、ガラスで跳ね返った視線の行き先を塗る（ほかの面は灰色）。空：水色／太陽・月の向き（1° 以内）：黄（雲の影の模様で隠れるなら橙）／海：青緑（太陽・月の真下の方位から左右 3° の、光の道ができる帯は黄緑）／窓枠の開口の内側（厚み）：赤／窓枠の板：茶／角の丸み：紫／壁・天井：灰／床：濃い灰／部屋の中の物：緑',
+    through: '窓・ガラスの所に、通り抜けた視線の行き先を塗る（ほかの面は灰色）。空：水色／太陽・月の向き（1° 以内）：黄（雲の影の模様で隠れるなら橙）／海：青緑（太陽・月の真下の方位から左右 3° の、光の道ができる帯は黄緑）',
+  };
+  const showLegend = (): void => { dbgLegend.text = DEBUG_LEGEND[settings.debugView ?? 'off']; };
+  fdbg.add(settings, 'debugView', { 使わない: 'off', ガラスに映る視線の行き先: 'reflect', '窓・ガラスを通る視線の行き先': 'through' }).name('塗り分け').onChange(showLegend);
+  wrapText(fdbg.add(dbgLegend, 'text').name('色').disable().listen());
+  fdbg.add(settings, 'debugSky').name('太陽と月の通り道・高度と方位の目盛りを重ねる（点線はガラスに映る通り道）');
+  showLegend();
+  if (settings.debugView === 'off' && !settings.debugSky) fdbg.close();
   const fv = gui.addFolder('光の計算');
   // 「軽くする方法を試す」にも同じ値を並べるので、どちらで動かしても両方の表示が付いてくるようにする
   fv.add(settings, 'bounces', 0, 6, 1).name('照り返しの回数').listen();
@@ -729,6 +748,8 @@ export function mountRoomUi(
   fc.add(settings, 'cloudShadow').name('雲が日差しをさえぎる（雲の影）');
   fc.add(settings, 'cloudAmount', 0, 1, 0.01).name('雲の量');
   fc.add(settings, 'cloudOpacity', 0, 1, 0.01).name('雲の厚さ（さえぎる割合）');
+  settings.sunDisk ??= true;
+  fc.add(settings, 'sunDisk').name('窓から見える太陽の円盤を描く');
   fc.add(settings, 'glintCloud').name('海・水盤に映るきらめきを雲で弱める');
   fc.add(settings, 'glintCloudK', 0, 1, 0.05).name('きらめきを弱める度合い（1 で雲のとおり）');
   fc.add(settings, 'cloudSizeM', 100, 5000, 10).name('雲のかたまりの大きさ（m）');
@@ -1218,7 +1239,7 @@ export function mountRoomUi(
 
   // 保存する中身（パネルの今の値）
   const collect = (): RoomSettingsFile => {
-    const { window: _w, spot: _s, ...render } = settings;
+    const { window: _w, spot: _s, debugView: _d, debugSky: _k, ...render } = settings;
     return {
       version: 1, windowSide: state.side, room: { ...room }, window: { ...win }, render, screenScene: screen.id,
       spot: { ...spot, lights: spot.lights.map((l) => ({ ...l })) },

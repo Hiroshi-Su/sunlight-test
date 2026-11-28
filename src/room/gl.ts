@@ -91,6 +91,8 @@ uniform float uCirrusW;      // 高い所の筋雲の筋の太さ（0 = 細い�
 uniform float uCloudMode;    // 窓越しに見える空の雲の描き方（0 = 2D、1 = 光のふり、2 = 粒、3 = ボリューム、4 = ボリューム＋多重散乱）
 uniform vec4 uCloudVol;      // 雲の層の厚さ（m）・ボリュームの歩数・細かい模様の強さ
 uniform float uGlintCloud;   // 海・水盤に映るきらめきを雲で弱める度合い（0 で弱めない）
+uniform float uSunDiskOn;    // 窓・ガラス越しに直接見える太陽の円盤を描くか（昼だけ 1）
+uniform float uDebugView;    // 構造を見る（デバッグ）：0 = 使わない、1 = ガラスに映る視線の行き先、2 = 窓・ガラスを通る視線の行き先
 uniform vec3 uCloudOffA, uCloudOffB;  // 雲の流れ（xy）と形の変化（z）。B は巻き戻した後の同じ動き
 uniform float uCloudBlend;
 const int MAX_PRISMS = ${MAX_PRISMS};
@@ -1556,6 +1558,27 @@ vec3 starField(vec3 o, vec3 d) {
 }
 // 窓から見える夜空の光：月の円盤と星
 vec3 nightLights(vec3 o, vec3 d) { return moonDisk(o, d) + starField(o, d); }
+// 窓・ガラス越しに直接見える太陽の円盤（本物の見かけの大きさ 0.53°）と、まわりのにじみ。昼だけ（夜の光の向きは月なので描かない）。
+// 円盤は露出をかけると白く飛ぶ明るさ（太陽の光 ÷ 円盤の大きさ）。雲：選んだ雲の描き方の画素ではその雲を通り抜ける割合、
+// ほかは 2D の雲の模様で、見えている雲と同じように隠す
+float skyCloudTrans(vec3 o, vec3 d) {
+  if (uCloudOn == 0 || d.y <= 0.0) return 1.0;
+  if (gCloudDone && uCloudMode > 0.5) return gCloudVal.a;
+  float t = (uCloudY - o.y) / max(d.y, 1e-3);
+  return 1.0 - uCloudOpacity * cloudDensity(o.xz + d.xz * t, 5) * smoothstep(0.02, 0.2, d.y);
+}
+vec3 sunDisk(vec3 o, vec3 d) {
+  if (uSunDiskOn < 0.5) return vec3(0.0);
+  float c = dot(d, uSunDir);
+  if (c < 0.996) return vec3(0.0);
+  float ang = sqrt(max(2.0 * (1.0 - c), 0.0)); // 太陽の中心からの角度（rad）
+  float r = uSunSinR;
+  float aa = max(uPixAngle, 0.15 * r);
+  float disk = (1.0 - smoothstep(r - aa, r + aa, ang)) / (PI * r * r);
+  float glow = 2.0 * exp(-ang * ang / (9.0 * r * r)) + 0.4 * exp(-ang / 0.02);
+  // 地平線の下に沈んだ分は隠れる（海・地面の向こう）
+  return uSunE * ((disk + glow) * smoothstep(-0.003, 0.003, d.y) * skyCloudTrans(o, d));
+}
 
 // 窓の外の海：点 o から向き d（下向き）で見た水面の明るさ。空の映り込み・太陽のきらめき・水の色を、反射の割合で混ぜる
 // 海面の太陽のきらめき（マイクロファセット）。n は描いた波の向き、m2 は描ききれない細かい波の傾きの 2 乗平均（粗さ）。
@@ -2795,7 +2818,7 @@ vec3 subSample(vec2 q, vec3 ind) {
       lt = vec3(outsideRadiance(p, normalize(d + (0.5 - dd) * slope)).r, lt.g, outsideRadiance(p, normalize(d + (0.5 + dd) * slope)).b);
     }
     gCloudHQ = false;
-    col += (1.0 - w) * (lt + nightLights(p, normalize(d + 0.5 * slope))) * glassTint(gf, c);
+    col += (1.0 - w) * (lt + nightLights(p, normalize(d + 0.5 * slope)) + sunDisk(p, normalize(d + 0.5 * slope))) * glassTint(gf, c);
     vec3 o2 = p + gn * EPS;
     d = reflect(d, gn);
     float t2 = exitRoom(o2, d, f);
@@ -2809,7 +2832,7 @@ vec3 subSample(vec2 q, vec3 ind) {
   }
   if (inWindow(f, p)) {
     gCloudHQ = !viaGlass; // 窓越しに直接見える空だけ、選んだ雲の描き方（ガラスに映った空は軽い計算）
-    vec3 r = col + outsideRadiance(p, d) + nightLights(p, d);
+    vec3 r = col + outsideRadiance(p, d) + nightLights(p, d) + sunDisk(p, d);
     gCloudHQ = false;
     return r;
   }
@@ -2819,10 +2842,60 @@ vec3 subSample(vec2 q, vec3 ind) {
   return col + w * (a * ind2 + a / PI * (sunLight(p + n * EPS, n) + curtainLight(p + n * EPS, n) + uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
 }
 
+// ---- 構造を見る（デバッグ。パネル「構造を見る」・?debug=reflect / through）----
+// 視線が最後にどこへ行くかを色で塗り分ける（光の計算はしない）。凡例は src/ui/room.ts の DEBUG_LEGEND
+vec3 debugGray(int f, vec3 p) { vec3 n = inwardNormal(f, p); return vec3(0.16 + 0.1 * abs(n.y) + 0.05 * abs(n.x)); }
+vec3 debugWhere(int f, vec3 p, vec3 d) {
+  if (inWindow(f, p)) {
+    if (d.y >= 0.0) {
+      // 太陽（夜は月）の向きから 1° 以内：黄。簡単な雲の模様（雲の影と同じ）で隠れるなら橙
+      if (uSunDir.y > 0.0 && dot(d, uSunDir) > 0.99985) return cloudOnly(p) < 0.5 ? vec3(1.0, 0.45, 0.05) : vec3(1.0, 0.92, 0.1);
+      return vec3(0.45, 0.75, 1.0);                       // 空
+    }
+    if (uSeaOn == 0) return vec3(0.45, 0.4, 0.3);           // 地面
+    // 海：太陽（月）の真下の方位から左右 3° 以内（波で跳ね返った光の道ができる帯）は黄緑
+    if (uSunDir.y > 0.0 && dot(normalize(d.xz), normalize(uSunDir.xz)) > 0.99863) return vec3(0.7, 1.0, 0.3);
+    return vec3(0.05, 0.5, 0.55);
+  }
+  float k = 0.7 + 0.3 * abs(dot(inwardNormal(f, p), d));
+  if (f >= 1088) return k * vec3(0.55);                   // 曲面の部屋の面
+  if (f >= 1064) return k * vec3(0.95, 0.15, 0.25);       // 窓枠の開口の内側（厚みの所）
+  if (f >= 1056) return k * vec3(0.6, 0.38, 0.18);        // 窓枠の板
+  if (f >= 1024) return k * vec3(0.6, 0.35, 0.85);        // 角の丸み（R）
+  if (f >= 8) return k * vec3(0.3, 0.75, 0.35);           // 部屋の中の物
+  if (f == 3) return k * vec3(0.3);                       // 床
+  return k * vec3(0.55);                                  // 壁・天井
+}
+vec3 debugView(vec2 q) {
+  int f; vec3 p, d;
+  if (!primaryHit(q, f, p, d)) return vec3(0.05);
+  bool glass = isGlass(f, p);
+  vec3 slope = vec3(0.0), gn = inwardNormal(f, p);
+  if (glass) {
+    int gf = dirOf(f);
+    vec2 gg; vec3 gH;
+    glassWaves(gf, glassUV(gf, p), gg, gH);
+    vec3 tu, tv;
+    glassAxes(gf, tu, tv);
+    slope = gg.x * tu + gg.y * tv;
+    gn = normalize(gn - slope);
+  }
+  if (uDebugView < 1.5) {
+    if (!glass) return debugGray(f, p);
+    vec3 o2 = p + gn * EPS, d2 = reflect(d, gn);
+    int f2;
+    float t2 = exitRoom(o2, d2, f2);
+    return debugWhere(f2, o2 + d2 * t2, d2);
+  }
+  if (!inWindow(f, p)) return debugGray(f, p);
+  return debugWhere(f, p, glass ? normalize(d + 0.5 * slope) : d);
+}
+
 void main() {
   vec2 px = gl_FragCoord.xy;
   gView = true;
   gCloudDone = false;
+  if (uDebugView > 0.5) { fragColor = vec4(debugView(px), 1.0); return; }
   gJit = fract(sin(dot(px, vec2(41.37, 289.13))) * 24634.6345); // 規則的な模様にならない、画素ごとのずらし
   int fc; vec3 pc, dc;
   bool hitC = primaryHit(px, fc, pc, dc);

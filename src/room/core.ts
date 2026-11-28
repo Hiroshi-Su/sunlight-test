@@ -352,6 +352,8 @@ export class RoomCore {
       uCirrusW: { value: 0.5 },                                      // 高い所の筋雲の筋の太さ（0 = 細い・1 = 太い）
       uCloudMode: { value: 0 },                                      // 窓越しに見える空の雲の描き方（0 = 2D、1 = 光のふり、2 = 粒、3 = ボリューム、4 = ボリューム＋多重散乱）
       uCloudVol: { value: new THREE.Vector4(800, 24, 0.5, 0.5) },      // 雲の層の厚さ（m）・ボリュームの歩数・細かい模様の強さ・高い所の筋雲の濃さ
+      uSunDiskOn: { value: 0 },                                   // 窓・ガラス越しに直接見える太陽の円盤を描くか（昼だけ 1）
+      uDebugView: { value: 0 },                                   // 構造を見る（デバッグ）：0 = 使わない、1 = ガラスに映る視線の行き先、2 = 窓・ガラスを通る視線の行き先
       uGlintCloud: { value: 1 },                                   // 海・水盤に映るきらめきを雲で弱める度合い（0 で弱めない）
       uCloudOffA: { value: new THREE.Vector3() },
       uCloudOffB: { value: new THREE.Vector3() },
@@ -798,6 +800,7 @@ export class RoomCore {
     // 本物の月のときは、太陽の向き（夜は地平線の下）から満ち欠けの形を決める。明るさは、露出をかけた後に白く飛ばず、
     // 表面の模様が見える値（本物どおりの明るさ（月の光 ÷ 円盤の大きさ）は数千倍明るく、真っ白になる）。色は月明かりの色を少しだけ
     const moonR = Math.asin(Math.min(0.02, 1737.4 / (real?.distanceKm ?? 384400))) * Math.max(0, moon.diskScale);
+    s.uSunDiskOn.value = sunUp && settings.sunDisk !== false ? 1 : 0;
     s.uMoonDisk.value.set(useMoon && moonR > 0 ? 1 : 0, Math.sin(Math.max(moonR, 1e-5)), real ? 1 : 0);
     s.uMoonDiskL.value.set(1, 1, 1).lerp(moonCol, 0.25).multiplyScalar((MOON_DISK_EXPOSED / (0.25 * Math.max(0.05, settings.exposure))) * moonW);
     s.uMoonSunDir.value.copy(moonDirection({ ...moon, azimuthDeg: sun.azimuth, altitudeDeg: sun.altitude }, this.facingAzimuth));
@@ -962,6 +965,7 @@ export class RoomCore {
     s.uCloudMode.value = Math.max(0, CLOUD_METHODS.indexOf(settings.cloudMethod ?? 'flat'));
     s.uCloudVol.value.set(Math.max(50, settings.cloudThickM ?? 800), Math.min(64, Math.max(4, Math.round(settings.cloudSteps ?? 24))), Math.min(1, Math.max(0, settings.cloudDetail ?? 0.5)), Math.min(1, Math.max(0, settings.cloudCirrus ?? 0.5)));
     s.uGlintCloud.value = settings.glintCloud ? settings.glintCloudK : 0;
+    s.uDebugView.value = settings.debugView === 'reflect' ? 1 : settings.debugView === 'through' ? 2 : 0;
     s.uCloudOffA.value.copy(this.cloudDrift.a);
     s.uCloudOffB.value.copy(this.cloudDrift.b);
     s.uCloudBlend.value = this.cloudDrift.blend;

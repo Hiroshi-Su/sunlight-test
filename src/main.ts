@@ -301,7 +301,8 @@ function frame(now: number): void {
       : null;
     moonNow = moonPosition(clock.date, roomSite.latitude, roomSite.longitude);
     const stars = { lstDeg: localSiderealDeg(clock.date, roomSite.longitude), latDeg: roomSite.latitude };
-    room.render({ solar: s, moon: moonNow, lightColor, sky: input.sky, screen, stars }, roomUi.settings);
+    const where = { date: clock.date, latitude: roomSite.latitude, longitude: roomSite.longitude, utcOffsetMinutes: roomSite.utcOffsetMinutes };
+    room.render({ solar: s, moon: moonNow, lightColor, sky: input.sky, screen, stars, where }, roomUi.settings);
   } else {
     const { def, params: p, opts } = current(lit, lightColor);
     stage.setScene(def);

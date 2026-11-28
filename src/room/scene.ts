@@ -18,6 +18,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { WindowSide } from '../config.ts';
 import type { Gpu } from '../gpu/webgpu.ts';
 import type { Backend } from '../stage.ts';
+import { moonPosition } from '../moon.ts';
+import { sunPosition } from '../solar.ts';
 import { RoomCore } from './core.ts';
 import { GlRoomRenderer, type RoomRenderer } from './gl.ts';
 import { GpuRoomRenderer } from './gpu.ts';
@@ -190,7 +192,7 @@ export function createRoomScene(
     last = { input, settings };
     trails?.render(camera, settings.trails, room,
       trailSceneColor(input.lightColor, input.solar.sun.altitude, settings.spot, core.spotOn));
-    drawGuides(settings);
+    drawGuides(settings, input);
     // マウスで動かす視点の位置は、下げる前に戻す（下げる量は毎フレーム、視点の位置から決め直す）
     if (lowered) { camera.position.y += lowered; camera.updateMatrixWorld(); }
   }
@@ -207,9 +209,28 @@ export function createRoomScene(
   }
 
   // ---- 合わせるための線：部屋の辺・床の格子・窓・スクリーン・ライトの位置を、カメラから見た位置に描く ----
-  function drawGuides(settings: RoomRenderSettings): void {
+  // 太陽と月の 1 日の通り道（現地の日付・場所ごとに 10 分おきに求めて覚えておく）
+  let skyPaths: { key: string; dayStart: number; sun: [number, number][]; moon: [number, number][] } | null = null;
+  function pathsFor(w: NonNullable<RoomInput['where']>): NonNullable<typeof skyPaths> {
+    const off = w.utcOffsetMinutes * 60_000;
+    const dayStart = Math.floor((w.date.getTime() + off) / 86_400_000) * 86_400_000 - off;
+    const key = `${dayStart}|${w.latitude}|${w.longitude}`;
+    if (skyPaths?.key === key) return skyPaths;
+    const sun: [number, number][] = [], moon: [number, number][] = [];
+    for (let m = 0; m <= 1440; m += 10) {
+      const d = new Date(dayStart + m * 60_000);
+      const sp = sunPosition(d, w.latitude, w.longitude);
+      const mp = moonPosition(d, w.latitude, w.longitude);
+      sun.push([sp.azimuth, sp.altitude]);
+      moon.push([mp.azimuth, mp.altitude]);
+    }
+    return (skyPaths = { key, dayStart, sun, moon });
+  }
+
+  function drawGuides(settings: RoomRenderSettings, input?: RoomInput): void {
     if (!guide) return;
-    if (!guideOpts.show) {
+    const sky = !!settings.debugSky && !!input?.where;
+    if (!guideOpts.show && !sky) {
       if (guideDrawn) { guide.getContext('2d')?.clearRect(0, 0, guide.width, guide.height); guideDrawn = false; }
       return;
     }
@@ -245,6 +266,8 @@ export function createRoomScene(
       g.lineWidth = width * dpr;
       g.stroke();
     };
+    if (sky) drawSky(g, cw, ch, dpr, settings, input!);
+    if (!guideOpts.show) return;
     const x0 = -W / 2, x1 = W / 2, z0 = 0, z1 = -D;
     // 床の格子
     const step = guideOpts.gridM;
@@ -294,10 +317,134 @@ export function createRoomScene(
     });
   }
 
+  // 構造を見る（デバッグ）：太陽と月の通り道を、目から見た向き（無限に遠い所）として画面に重ねる。
+  // 高度・方位の目盛り、1 日の通り道（1 時間ごとの時刻）、今の位置（方位・高度）、ガラスの面で跳ね返して見える通り道（点線）
+  function drawSky(g: CanvasRenderingContext2D, cw: number, ch: number, dpr: number, settings: RoomRenderSettings, input: RoomInput): void {
+    const w = input.where!;
+    const paths = pathsFor(w);
+    const eye = camera.position;
+    const inv = camera.matrixWorldInverse, proj = camera.projectionMatrix;
+    const dirOf = (az: number, alt: number): THREE.Vector3 => {
+      const r = Math.PI / 180, d = (az - facingAzimuth) * r, a = alt * r;
+      return new THREE.Vector3(Math.cos(a) * Math.sin(d), Math.sin(a), -Math.cos(a) * Math.cos(d));
+    };
+    // 向き → 画面の画素（目の後ろなら null）
+    const px = (dir: THREE.Vector3): [number, number] | null => {
+      const v = eye.clone().addScaledVector(dir, 1000).applyMatrix4(inv);
+      if (-v.z < camera.near) return null;
+      const c = v.applyMatrix4(proj);
+      return [(c.x * 0.5 + 0.5) * cw, (0.5 - c.y * 0.5) * ch];
+    };
+    const poly = (dirs: (THREE.Vector3 | null)[], color: string, width: number, dash: number[] = []): void => {
+      g.beginPath();
+      let pen = false;
+      for (const d of dirs) {
+        const p = d && px(d);
+        // 画面の外へ大きく飛ぶ所（目の真横を回る所）はつながない
+        if (!p || Math.abs(p[0]) > 4 * cw || Math.abs(p[1]) > 4 * ch) { pen = false; continue; }
+        if (pen) g.lineTo(p[0], p[1]); else g.moveTo(p[0], p[1]);
+        pen = true;
+      }
+      g.setLineDash(dash.map((x) => x * dpr));
+      g.strokeStyle = color;
+      g.lineWidth = width * dpr;
+      g.stroke();
+      g.setLineDash([]);
+    };
+    const label = (p: [number, number] | null, text: string, color: string, dx = 6, dy = -6): void => {
+      if (!p || p[0] < -50 || p[0] > cw + 50 || p[1] < -20 || p[1] > ch + 20) return;
+      g.font = `${12 * dpr}px sans-serif`;
+      g.lineWidth = 3 * dpr;
+      g.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+      g.strokeText(text, p[0] + dx * dpr, p[1] + dy * dpr);
+      g.fillStyle = color;
+      g.fillText(text, p[0] + dx * dpr, p[1] + dy * dpr);
+    };
+    const dot = (p: [number, number] | null, color: string, r: number): void => {
+      if (!p) return;
+      g.beginPath();
+      g.arc(p[0], p[1], r * dpr, 0, 2 * Math.PI);
+      g.fillStyle = color;
+      g.fill();
+      g.lineWidth = 1.5 * dpr;
+      g.strokeStyle = 'rgba(0, 0, 0, 0.8)';
+      g.stroke();
+    };
+    // 高度・方位の目盛り：地平線（高度 0°）と 10° ごとの高度の線、15° ごとの方位の線（北・東・南・西は名前も）
+    const azs: number[] = [];
+    for (let a = 0; a <= 360; a += 2) azs.push(a);
+    for (let alt = 0; alt <= 80; alt += 10) {
+      poly(azs.map((a) => dirOf(a, alt)), alt === 0 ? 'rgba(255, 255, 255, 0.8)' : 'rgba(255, 255, 255, 0.25)', alt === 0 ? 1.5 : 1);
+      if (alt > 0) label(px(dirOf(facingAzimuth, alt)), `高度 ${alt}°`, 'rgba(255, 255, 255, 0.8)', 4, -3);
+    }
+    const NAMES: Record<number, string> = { 0: '北', 90: '東', 180: '南', 270: '西' };
+    for (let a = 0; a < 360; a += 15) {
+      const alts: number[] = [];
+      for (let t = 0; t <= 85; t += 5) alts.push(t);
+      poly(alts.map((t) => dirOf(a, t)), 'rgba(255, 255, 255, 0.18)', 1);
+      label(px(dirOf(a, 0)), `${NAMES[a] ? NAMES[a] + ' ' : ''}${a}°`, 'rgba(255, 255, 255, 0.85)', 3, 14);
+    }
+    // 1 日の通り道。地平線より上は実線、下は細い点線。1 時間ごとに点と時刻
+    const draw = (pts: [number, number][], color: string, name: string, now: { azimuth: number; altitude: number } | undefined, mirror: number | null): void => {
+      const flip = (d: THREE.Vector3): THREE.Vector3 => {
+        if (mirror === null) return d;
+        const m = d.clone();
+        m.setComponent(mirror, -m.getComponent(mirror));
+        return m;
+      };
+      const above = pts.map(([a, h]) => (h >= 0 ? flip(dirOf(a, h)) : null));
+      const below = pts.map(([a, h]) => (h < 0 && h > -20 ? flip(dirOf(a, h)) : null));
+      poly(above, color, mirror === null ? 2.5 : 1.5, mirror === null ? [] : [6, 4]);
+      if (mirror === null) poly(below, color, 1, [2, 4]);
+      for (let i = 0; i < pts.length; i += 6) {
+        const [a, h] = pts[i]!;
+        if (h < 0) continue;
+        const p = px(flip(dirOf(a, h)));
+        dot(p, color, mirror === null ? 3 : 2);
+        if (mirror === null) label(p, `${i / 6}時`, color);
+      }
+      if (now && now.altitude > -20) {
+        const p = px(flip(dirOf(now.azimuth, now.altitude)));
+        dot(p, color, mirror === null ? 7 : 5);
+        label(p, mirror === null
+          ? `${name} 方位 ${now.azimuth.toFixed(0)}°・高度 ${now.altitude.toFixed(1)}°`
+          : `ガラスに映る${name}`, color, 10, mirror === null ? 18 : -10);
+      }
+    };
+    // ガラスの面で跳ね返して見える通り道（ガラスにしている面ごと。面に垂直な成分を反転した向き）
+    const GLASS_AXIS: Record<string, number> = { right: 0, left: 0, ceiling: 1, front: 2, back: 2 };
+    const mirrors = [...new Set(Object.entries(settings.glass).filter(([, on]) => on).map(([f]) => GLASS_AXIS[f]!))];
+    for (const m of mirrors) {
+      draw(paths.sun, 'rgba(255, 210, 60, 0.75)', '太陽', input.solar.sun, m);
+      draw(paths.moon, 'rgba(170, 200, 255, 0.75)', '月', input.moon, m);
+    }
+    draw(paths.sun, 'rgb(255, 210, 60)', '太陽', input.solar.sun, null);
+    draw(paths.moon, 'rgb(170, 200, 255)', '月', input.moon, null);
+    // 左上の説明：今の太陽・月の方位と高度、画面のどこにあるか（画面の外なら、正面から見てどちらか）、カメラの向き
+    const where = (p: { azimuth: number; altitude: number } | undefined): string => {
+      if (!p) return '';
+      const rel = ((p.azimuth - facingAzimuth + 540) % 360) - 180; // 正面から右回りに測った角度（−180〜180）
+      const q = px(dirOf(p.azimuth, p.altitude));
+      const side = Math.abs(rel) > 135 ? '後ろ' : Math.abs(rel) > 45 ? (rel > 0 ? '右' : '左') : '正面';
+      const on = q && q[0] >= 0 && q[0] <= cw && q[1] >= 0 && q[1] <= ch;
+      return `方位 ${p.azimuth.toFixed(0)}°・高度 ${p.altitude.toFixed(1)}°（正面から${rel >= 0 ? '右' : '左'}へ ${Math.abs(rel).toFixed(0)}°・${side}${on ? '・画面の中' : '・画面の外'}${p.altitude < 0 ? '・地平線の下' : ''}）`;
+    };
+    const c = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+    const caz = ((facingAzimuth + (Math.atan2(c.x, -c.z) * 180) / Math.PI) % 360 + 360) % 360;
+    const calt = (Math.asin(Math.max(-1, Math.min(1, c.y))) * 180) / Math.PI;
+    const lines: [string, string][] = [
+      [`太陽：${where(input.solar.sun)}`, 'rgb(255, 210, 60)'],
+      [`月：${where(input.moon)}`, 'rgb(170, 200, 255)'],
+      [`正面（スクリーンの向き）：方位 ${facingAzimuth}°　カメラの向き：方位 ${caz.toFixed(0)}°・高度 ${calt.toFixed(0)}°`, 'rgb(255, 255, 255)'],
+      ['実線＝本物の通り道（点は 1 時間ごと）／点線＝ガラスに映る通り道', 'rgba(255, 255, 255, 0.8)'],
+    ];
+    lines.forEach(([t, col], i) => label([4 * dpr, (18 + 17 * i) * dpr], t, col, 4, 0));
+  }
+
   /** 合わせるための線の出し方を変える */
   function setGuides(next: GuideOptions): void {
     guideOpts = { ...next };
-    if (last) drawGuides(last.settings);
+    if (last) drawGuides(last.settings, last.input);
   }
 
   /** 今の設定で続けて描き、GPU の処理が終わるまで待って 1 フレームあたりの時間（ms）を測る（その間は描画が止まる） */

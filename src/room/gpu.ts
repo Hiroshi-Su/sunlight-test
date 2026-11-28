@@ -1390,6 +1390,24 @@ fn starField(o: vec3f, d: vec3f) -> vec3f {
 }
 // 窓から見える夜空の光：月の円盤と星
 fn nightLights(o: vec3f, d: vec3f) -> vec3f { return moonDisk(o, d) + starField(o, d); }
+// 窓・ガラス越しに直接見える太陽の円盤（src/room/gl.ts の sunDisk と同じ）
+fn skyCloudTrans(o: vec3f, d: vec3f) -> f32 {
+  if (u.uCloudOn < 0.5 || d.y <= 0.0) { return 1.0; }
+  if (gCloudDone && u.uCloudMode > 0.5) { return gCloudVal.a; }
+  let t = (u.uCloudY - o.y) / max(d.y, 1e-3);
+  return 1.0 - u.uCloudOpacity * cloudDensity(o.xz + d.xz * t, 5) * smoothstep(0.02, 0.2, d.y);
+}
+fn sunDisk(o: vec3f, d: vec3f) -> vec3f {
+  if (u.uSunDiskOn < 0.5) { return vec3f(0.0); }
+  let c = dot(d, u.uSunDir);
+  if (c < 0.996) { return vec3f(0.0); }
+  let ang = sqrt(max(2.0 * (1.0 - c), 0.0));
+  let r = u.uSunSinR;
+  let aa = max(u.uPixAngle, 0.15 * r);
+  let disk = (1.0 - smoothstep(r - aa, r + aa, ang)) / (PI * r * r);
+  let glow = 2.0 * exp(-ang * ang / (9.0 * r * r)) + 0.4 * exp(-ang / 0.02);
+  return u.uSunE * ((disk + glow) * smoothstep(-0.003, 0.003, d.y) * skyCloudTrans(o, d));
+}
 
 // 窓の外の海：点 o から向き d（下向き）で見た水面の明るさ
 @group(0) @binding(11) var ocean0: texture_2d<f32>;
@@ -2652,7 +2670,7 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
       lt = vec3f(outsideRadiance(p, normalize(d + (0.5 - dd) * slope)).r, lt.g, outsideRadiance(p, normalize(d + (0.5 + dd) * slope)).b);
     }
     gCloudHQ = false;
-    col += (1.0 - w) * (lt + nightLights(p, normalize(d + 0.5 * slope))) * glassTint(gf, c);
+    col += (1.0 - w) * (lt + nightLights(p, normalize(d + 0.5 * slope)) + sunDisk(p, normalize(d + 0.5 * slope))) * glassTint(gf, c);
     let o2 = p + gn * EPS;
     d = reflect(d, gn);
     let e2 = exitRoom(o2, d);
@@ -2666,7 +2684,7 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
   }
   if (inWindow(f, p)) {
     gCloudHQ = !viaGlass; // 窓越しに直接見える空だけ、選んだ雲の描き方（ガラスに映った空は軽い計算）
-    let r = col + outsideRadiance(p, d) + nightLights(p, d);
+    let r = col + outsideRadiance(p, d) + nightLights(p, d) + sunDisk(p, d);
     gCloudHQ = false;
     return r;
   }
@@ -2676,10 +2694,58 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
   return col + w * (a * ind2 + a / PI * (sunLight(p + n * EPS, n) + curtainLight(p + n * EPS, n) + u.uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
 }
 
+// ---- 構造を見る（デバッグ。src/room/gl.ts の debugView と同じ）----
+fn debugGray(f: i32, p: vec3f) -> vec3f { let n = inwardNormal(f, p); return vec3f(0.16 + 0.1 * abs(n.y) + 0.05 * abs(n.x)); }
+fn debugWhere(f: i32, p: vec3f, d: vec3f) -> vec3f {
+  if (inWindow(f, p)) {
+    if (d.y >= 0.0) {
+      if (u.uSunDir.y > 0.0 && dot(d, u.uSunDir) > 0.99985) { return select(vec3f(1.0, 0.92, 0.1), vec3f(1.0, 0.45, 0.05), cloudOnly(p) < 0.5); }
+      return vec3f(0.45, 0.75, 1.0);
+    }
+    if (u.uSeaOn < 0.5) { return vec3f(0.45, 0.4, 0.3); }
+    if (u.uSunDir.y > 0.0 && dot(normalize(d.xz), normalize(u.uSunDir.xz)) > 0.99863) { return vec3f(0.7, 1.0, 0.3); }
+    return vec3f(0.05, 0.5, 0.55);
+  }
+  let k = 0.7 + 0.3 * abs(dot(inwardNormal(f, p), d));
+  if (f >= 1088) { return k * vec3f(0.55); }
+  if (f >= 1064) { return k * vec3f(0.95, 0.15, 0.25); }
+  if (f >= 1056) { return k * vec3f(0.6, 0.38, 0.18); }
+  if (f >= 1024) { return k * vec3f(0.6, 0.35, 0.85); }
+  if (f >= 8) { return k * vec3f(0.3, 0.75, 0.35); }
+  if (f == 3) { return k * vec3f(0.3); }
+  return k * vec3f(0.55);
+}
+fn debugView(q: vec2f) -> vec3f {
+  let h = primaryHit(q);
+  if (!h.ok) { return vec3f(0.05); }
+  let f = h.face;
+  let p = h.p;
+  let d = h.dir;
+  let glass = isGlass(f, p);
+  var slope = vec3f(0.0);
+  var gn = inwardNormal(f, p);
+  if (glass) {
+    let gf = dirOf(f);
+    let gw = glassWaves(gf, glassUV(gf, p));
+    slope = gw.g.x * glassTu(gf) + gw.g.y * glassTv(gf);
+    gn = normalize(gn - slope);
+  }
+  if (u.uDebugView < 1.5) {
+    if (!glass) { return debugGray(f, p); }
+    let o2 = p + gn * EPS;
+    let d2 = reflect(d, gn);
+    let e2 = exitRoom(o2, d2);
+    return debugWhere(e2.face, o2 + d2 * e2.t, d2);
+  }
+  if (!inWindow(f, p)) { return debugGray(f, p); }
+  return debugWhere(f, p, select(d, normalize(d + 0.5 * slope), glass));
+}
+
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let px = vec2f(pos.x, u.uRes.y - pos.y); // WebGL の gl_FragCoord と同じ
   gView = true;
   gCloudDone = false;
+  if (u.uDebugView > 0.5) { return vec4f(debugView(px), 1.0); }
   gJit = fract(sin(dot(px, vec2f(41.37, 289.13))) * 24634.6345);
   let hc = primaryHit(px);
   // スクリーンの映像を読むぼかしの段は、隣の画素との差から決める（WGSL では分岐の中で求められないので、先に求めておく）

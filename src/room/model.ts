@@ -40,6 +40,8 @@ export interface RoomInput {
   screen?: RoomScreenImage | null;
   /** 星空の向き：地方恒星時（度）と見る場所の緯度（度）。なければ星を描かない */
   stars?: { lstDeg: number; latDeg: number };
+  /** 日時と場所（構造を見る（デバッグ）で、太陽と月の 1 日の通り道を描くため） */
+  where?: { date: Date; latitude: number; longitude: number; utcOffsetMinutes: number };
 }
 
 /** 画面の設定（パネルから変える） */
@@ -123,6 +125,12 @@ export interface RoomRenderSettings {
   glintCloud: boolean;
   /** 弱める度合い（0〜1。1 で雲の厚さのとおり、0.5 で弱まり方が半分） */
   glintCloudK: number;
+  /** 窓・ガラス越しに直接見える空に、太陽の円盤（とまわりのにじみ）を描く（既定はオン） */
+  sunDisk?: boolean;
+  /** 構造を見る（デバッグ）：視線が最後にどこへ行くかを色で塗り分ける。reflect = ガラスに映る視線、through = 窓・ガラスを通る視線。保存しない */
+  debugView?: DebugView;
+  /** 構造を見る（デバッグ）：太陽と月の 1 日の通り道・高度と方位の目盛り・ガラスに映る通り道を、画面に重ねて描く。保存しない */
+  debugSky?: boolean;
   /** 雲のかたまりの大きさ（m）・高さ（m） */
   cloudSizeM: number;
   cloudHeightM: number;
@@ -764,6 +772,9 @@ export interface PrismCurtain {
 
 export const CURTAIN_FUSES = ['off', 'curtain', 'shimmer'] as const;
 export const CURTAIN_SOURCES = ['sun', 'above'] as const;
+export const DEBUG_VIEWS = ['off', 'reflect', 'through'] as const;
+export type DebugView = (typeof DEBUG_VIEWS)[number];
+
 export const CURTAIN_SHAPES = ['shimmer', 'noise'] as const;
 export type CurtainShape = (typeof CURTAIN_SHAPES)[number];
 export type CurtainSource = (typeof CURTAIN_SOURCES)[number];
