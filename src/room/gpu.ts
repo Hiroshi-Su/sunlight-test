@@ -7,7 +7,7 @@ import * as THREE from 'three';
 import { type Layout, buildLayout, writeLayout } from '../gpu/layout.ts';
 import { FULLSCREEN_VS, FullscreenPipeline, type Gpu, MipGenerator, configureCanvas, textureCache } from '../gpu/webgpu.ts';
 import { WGSL_SIMPLEX3 } from '../scenes/shader.ts';
-import { MAX_DRAW_OBJECTS, CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type CausticPass, type RoomCore, type RoomFrame, CURTAIN_DIV, shapeVariant } from './core.ts';
+import { MAX_DRAW_OBJECTS, CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type CausticPass, type RoomCore, type RoomFrame, CURTAIN_DIV, CLOUD_DIV, shapeVariant } from './core.ts';
 import type { RoomRenderer } from './gl.ts';
 import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_TEX_PARTS, TEX_SURFACES, type RoomScreenImage } from './model.ts';
 import { MAX_FILLETS, MAX_ROOM_PRIMS } from './step.ts';
@@ -903,11 +903,15 @@ fn cloudCellHash(c: vec2f) -> vec2f { return fract(sin(vec2f(dot(c, vec2f(127.1,
 // 雲の群れ方の模様：x = まだら、y = かたまり（src/room/gl.ts と同じ）
 fn cloudGroups(q: vec2f, off: vec3f) -> vec2f {
   let p = q + off.xy;
-  let g = snoise(vec3f(p * 0.22 + vec2f(31.7, 5.3), off.z * 0.25));
+  // 使わない群れ方を飛ばすときは、0 にした方を求めない（src/room/gl.ts と同じ）
+  let skip = u.uCloudPerf.z > 0.5;
+  var g = 0.0;
+  if (!skip || u.uCloudGroup.x > 0.0) { g = snoise(vec3f(p * 0.22 + vec2f(31.7, 5.3), off.z * 0.25)); }
   let c = p * 0.8;
   let i = floor(c);
   let f = c - i;
   var k = 0.0;
+  if (skip && u.uCloudGroup.y <= 0.0) { return vec2f(g, k); }
   for (var y = -1; y <= 1; y++) {
     for (var x = -1; x <= 1; x++) {
       let o = vec2f(f32(x), f32(y));
@@ -1205,7 +1209,7 @@ fn cloudVolume(o: vec3f, d: vec3f) -> vec4f {
   var n = i32(u.uCloudVol.y + 0.5);
   var nl = 4;
   var lmul = 0.18;
-  if (mode == 2) { n = 12; nl = 2; lmul = 0.3; }
+  if (mode == 2) { n = select(12, 8, u.uCloudPerf.y > 0.5); nl = 2; lmul = 0.3; }
   let detail = mode >= 3;
   let dt = len / f32(n);
   let K = 0.035;
@@ -1250,6 +1254,19 @@ fn cloudVolume(o: vec3f, d: vec3f) -> vec4f {
 }
 // #end
 
+// 選んだ描き方（光のふり・立体）で求めた雲：rgb = 雲が足す光、a = 雲を通り抜ける割合
+fn cloudChosen(o: vec3f, d: vec3f) -> vec4f {
+  var v = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (u.uCloudOn < 0.5 || d.y <= 0.0) { return v; }
+  // #cloudlit
+  v = cloudLit(o, d);
+  // #end
+  // #cloudvol
+  v = cloudVolume(o, d);
+  // #end
+  return v;
+}
+
 fn cloudySky(o: vec3f, d: vec3f) -> vec3f {
   let sky = skyRadiance(d) + lighthouseSky(o, d, 1e9);
   if (u.uCloudOn < 0.5 || d.y <= 0.0) { return sky; }
@@ -1257,12 +1274,7 @@ fn cloudySky(o: vec3f, d: vec3f) -> vec3f {
   if (gCloudHQ && u.uCloudMode > 0.5) {
     // 選んだ描き方のコードだけをシェーダーに入れる（src/room/gl.ts と同じ）
     if (!gCloudDone) {
-      // #cloudlit
-      gCloudVal = cloudLit(o, d);
-      // #end
-      // #cloudvol
-      gCloudVal = cloudVolume(o, d);
-      // #end
+      gCloudVal = cloudChosen(o, d);
       gCloudDone = true;
     }
     return sky * gCloudVal.a + gCloudVal.rgb;
@@ -1989,6 +2001,23 @@ fn accumAt(q: vec2f) -> vec3f {
 @group(1) @binding(3) var curtTex: texture_2d<f32>;
 @group(1) @binding(4) var curtS: sampler;
 // 筋の画像を、まわりの画素と混ぜて読む（src/room/gl.ts と同じ。uv は上が原点）
+// 窓越しに見える雲（半分の解像度で求めたもの。cloudShader）。GPU が画像を 17 枚読めないときは、#cloudhalf〜#end を外す（切り替えは効かない）
+// #cloudhalf
+@group(1) @binding(5) var cloudTex: texture_2d<f32>;
+// 雲を半分の解像度で求めたときは、向き d の雲をその画像から読んで、この画素の雲にする（src/room/gl.ts と同じ。画面の外の向きは、その場で求める）
+fn cloudFromHalf(d: vec3f) {
+  if (u.uCloudPerf.x < 0.5 || gCloudDone || u.uCloudOn < 0.5 || u.uCloudMode < 0.5 || d.y <= 0.0) { return; }
+  let c = u.uViewProj * vec4f(d, 0.0);
+  if (c.w <= 0.0) { return; }
+  let uv = c.xy / c.w * 0.5 + 0.5;
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return; }
+  gCloudVal = textureSampleLevel(cloudTex, curtS, vec2f(uv.x, 1.0 - uv.y), 0.0); // 画像は上が原点
+  gCloudDone = true;
+}
+// #end
+// #nocloudhalf
+fn cloudFromHalf(d: vec3f) { }
+// #end
 fn curtainBlur(uv: vec2f) -> vec3f {
   let t = 1.0 / vec2f(textureDimensions(curtTex));
   return 0.25 * (textureSampleLevel(curtTex, curtS, uv + t * vec2f(-0.75, -0.75), 0.0).rgb + textureSampleLevel(curtTex, curtS, uv + t * vec2f(0.75, -0.75), 0.0).rgb
@@ -2664,6 +2693,7 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
     let c = clamp(dot(-d, gn), 0.0, 1.0);
     w = glassFresnel(c);
     gCloudHQ = true; // ガラス越しに直接見える空：選んだ雲の描き方
+    cloudFromHalf(normalize(d + 0.5 * slope));
     var lt = outsideRadiance(p, normalize(d + 0.5 * slope));
     if (u.uGlassWaveB[gf].x > 0.0 && u.uGlassWaveA[gf].x > 0.5) {
       let dd = 0.012 * u.uGlassWaveB[gf].x * 0.5;
@@ -2684,6 +2714,7 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
   }
   if (inWindow(f, p)) {
     gCloudHQ = !viaGlass; // 窓越しに直接見える空だけ、選んだ雲の描き方（ガラスに映った空は軽い計算）
+    if (!viaGlass) { cloudFromHalf(d); }
     let r = col + outsideRadiance(p, d) + nightLights(p, d) + sunDisk(p, d);
     gCloudHQ = false;
     return r;
@@ -2785,6 +2816,20 @@ const curtainShader = displayShader.slice(0, displayShader.indexOf('@fragment fn
   gView = true;
   let h = primaryHit(px);
   return vec4f(curtainAir(u.uCamPos, h.dir, select(1e3, distance(u.uCamPos, h.p), h.ok), pos.xy), 1.0);
+}
+`;
+
+// 窓越しに見える雲だけを、画面の縦横 1/uCloudDiv の画像で求める（src/room/gl.ts の cloudFrag と同じ。group(1) は使わない）
+const cloudShader = displayShader.slice(0, displayShader.indexOf('@fragment fn fs(')) + /* wgsl */ `
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  // 小さい画像の画素の真ん中に当たる、画面の画素の位置（WebGL と同じく左下が原点）
+  let px = vec2f(pos.x, ceil(u.uRes.y / u.uCloudDiv) - pos.y) * u.uCloudDiv;
+  gView = true;
+  gJit = fract(sin(dot(px, vec2f(41.37, 289.13))) * 24634.6345);
+  let ndc = px / u.uRes * 2.0 - 1.0;
+  let v = u.uProjInv * vec4f(ndc, 1.0, 1.0);
+  let d = normalize((u.uCamWorld * vec4f(v.xyz / v.w, 0.0)).xyz);
+  return cloudChosen(u.uCamPos, d);
 }
 `;
 
@@ -2956,6 +3001,11 @@ export class GpuRoomRenderer implements RoomRenderer {
   /** I：光のカーテンの筋を、画面の縦横 1/CURTAIN_DIV の画像で求める段 */
   private readonly curtainPipeline: GPURenderPipeline;
   private curtainT: GPUTexture | null = null;
+  /** 窓越しに見える雲（画面の縦横 1/CLOUD_DIV。perf.cloudHalf のときだけ求める） */
+  private readonly cloudPipeline: GPURenderPipeline;
+  private cloudT: GPUTexture | null = null;
+  /** 画面に出す段階で、雲の画像も読めるか（1 つの段階で読める画像が 17 枚以上の GPU だけ） */
+  private readonly cloudHalfOk: boolean;
   private readonly causticPipeline: GPURenderPipeline;
   private readonly causticBinds: [GPUBindGroup, GPUBindGroup];
   private readonly causticTex = new Map<number, GPUTexture>();
@@ -3007,6 +3057,7 @@ export class GpuRoomRenderer implements RoomRenderer {
 
     // 値はすべて core の同じ物を参照する（core が書き換えれば、そのまま描く値になる）
     this.uniforms = { ...core.shared, uCausOn: core.causOn, ...core.trace, ...core.display };
+    this.cloudHalfOk = device.limits.maxSampledTexturesPerShaderStage >= 17;
     this.layout = buildLayout(this.uniforms, 'Room');
     this.data = new Float32Array(this.layout.size / 4);
     this.buffer = device.createBuffer({ size: this.layout.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: 'room-values' });
@@ -3048,7 +3099,7 @@ export class GpuRoomRenderer implements RoomRenderer {
     // 水盤の魚：画面に出す段階で読む画像（光と道のり・色・影）と、魚を描くときの模様
     this.fishSampleLayout = device.createBindGroupLayout({
       label: 'room-fish-sample',
-      entries: [tex(0, 'unfilterable-float'), tex(1, 'unfilterable-float'), tex(2), tex(3), { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } }],
+      entries: [tex(0, 'unfilterable-float'), tex(1, 'unfilterable-float'), tex(2), tex(3), { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } }, ...(this.cloudHalfOk ? [tex(5)] : [])],
     });
     this.fishDrawLayout = device.createBindGroupLayout({
       label: 'room-fish-draw',
@@ -3059,8 +3110,10 @@ export class GpuRoomRenderer implements RoomRenderer {
     });
     this.objBuffer = device.createBuffer({ size: this.objData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, label: 'room-objects' });
     this.fishShadow = device.createTexture({ size: [FISH_SHADOW_SIZE, FISH_SHADOW_SIZE], format: 'r8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-fish-shadow' });
+    // 雲を半分の解像度で求める画像を読めるときは「// #cloudhalf」、読めないときは「// #nocloudhalf」の行だけ残す
+    const half = (code: string): string => code.replace(/^[ \t]*\/\/ #(cloudhalf|nocloudhalf)\n([\s\S]*?)^[ \t]*\/\/ #end\n/gm, (_m, kind: string, body: string) => ((kind === 'cloudhalf') === this.cloudHalfOk ? body : ''));
     const fullscreen = (code: string, format: GPUTextureFormat, label: string, extra: GPUBindGroupLayout[] = []): GPURenderPipeline => {
-      const module = device.createShaderModule({ code: shapeVariant(head + code, core.shapes, core.shell, core.cloudMethod), label });
+      const module = device.createShaderModule({ code: shapeVariant(half(head + code), core.shapes, core.shell, core.cloudMethod), label });
       return device.createRenderPipeline({
         label,
         layout: device.createPipelineLayout({ bindGroupLayouts: [this.mainLayout, ...extra] }),
@@ -3071,6 +3124,7 @@ export class GpuRoomRenderer implements RoomRenderer {
     this.tracePipeline = fullscreen(traceShader, ACCUM, 'room-trace');
     this.displayPipeline = fullscreen(displayShader, gpu.format, 'room-display', [this.fishSampleLayout]);
     this.curtainPipeline = fullscreen(curtainShader, CURTAIN, 'room-curtain');
+    this.cloudPipeline = fullscreen(cloudShader, CURTAIN, 'room-cloud');
     const fmodule = device.createShaderModule({ code: shapeVariant(head + fishShader, core.shapes, core.shell, core.cloudMethod), label: 'room-fish' });
     const fishBuffers: GPUVertexBufferLayout[] = [
       { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
@@ -3154,6 +3208,11 @@ export class GpuRoomRenderer implements RoomRenderer {
       size: [Math.max(1, Math.ceil(w / CURTAIN_DIV)), Math.max(1, Math.ceil(h / CURTAIN_DIV))], format: CURTAIN,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-curtain',
     });
+    this.cloudT?.destroy();
+    this.cloudT = device.createTexture({
+      size: [Math.max(1, Math.ceil(w / CLOUD_DIV)), Math.max(1, Math.ceil(h / CLOUD_DIV))], format: CURTAIN,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-cloud',
+    });
     this.fishSampleBind = device.createBindGroup({
       layout: this.fishSampleLayout,
       entries: [
@@ -3162,6 +3221,7 @@ export class GpuRoomRenderer implements RoomRenderer {
         { binding: 2, resource: this.fishShadow.createView() },
         { binding: 3, resource: this.curtainT.createView() },
         { binding: 4, resource: this.linearS },
+        ...(this.cloudHalfOk ? [{ binding: 5, resource: this.cloudT.createView() }] : []),
       ],
     });
     this.rebind();
@@ -3244,6 +3304,15 @@ export class GpuRoomRenderer implements RoomRenderer {
       cp.setBindGroup(0, this.displayBinds[this.current]!);
       cp.draw(3);
       cp.end();
+    }
+
+    // 窓越しに見える雲を、小さい画像で求める（半分の解像度にするときだけ）
+    if ((this.uniforms.uCloudPerf!.value as THREE.Vector3).x > 0.5 && (this.uniforms.uCloudOn!.value as number) > 0 && (this.uniforms.uCloudMode!.value as number) > 0.5 && this.cloudHalfOk && this.cloudT) {
+      const cl = encoder.beginRenderPass({ colorAttachments: [{ view: this.cloudT.createView(), loadOp: 'clear', storeOp: 'store' }] });
+      cl.setPipeline(this.cloudPipeline);
+      cl.setBindGroup(0, this.displayBinds[this.current]!);
+      cl.draw(3);
+      cl.end();
     }
 
     // 段階 2：画面に出す
@@ -3395,6 +3464,7 @@ export class GpuRoomRenderer implements RoomRenderer {
   dispose(): void {
     this.accum?.forEach((t) => t.destroy());
     this.curtainT?.destroy();
+    this.cloudT?.destroy();
     for (const t of this.causticTex.values()) t.destroy();
     this.screenTex.destroy();
     this.texArr.destroy();

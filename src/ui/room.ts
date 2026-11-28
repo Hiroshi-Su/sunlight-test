@@ -171,13 +171,16 @@ export interface VenuePreset {
  * @param configSide config/site.json の窓の位置（初期値）
  * @param saved 保存した room の設定（config/room.json の中身。なければ null）。コードの既定に重ね、URL の指定がさらに優先する
  */
-/** ?perf= の値（カンマ区切り：default / sub1 / sunN / smoothN / half）を、軽くする方法の切り替えに当てる。default は保存した切り替えを捨てて既定に戻す（比べる用） */
+/** ?perf= の値（カンマ区切り：default / sub1 / sunN / smoothN / half / cloudHalf / cloudFew / groupSkip）を、軽くする方法の切り替えに当てる。default は保存した切り替えを捨てて既定に戻す（比べる用） */
 function perfFromUrl(v: string | null, base: PerfSettings): PerfSettings {
   let out = { ...base };
   for (const t of (v ?? '').split(',')) {
     if (t === 'default') out = { ...PERF_DEFAULTS };
     else if (t === 'sub1') out.subsample4 = false;
     else if (t === 'half') out.traceHalf = true;
+    else if (t === 'cloudHalf') out.cloudHalf = true;
+    else if (t === 'cloudFew') out.cloudFewSteps = true;
+    else if (t === 'groupSkip') out.cloudGroupSkip = true;
     else if (/^sun\d+$/.test(t)) out.sunPoints = Math.min(12, Math.max(1, Number(t.slice(3))));
     else if (/^smooth[123]$/.test(t)) out.smoothRadius = Number(t.slice(6));
   }
@@ -475,6 +478,12 @@ export function mountRoomUi(
   fperf.add(settings.perf, 'sunPoints', 1, 12, 1).name('直射日光を確かめる太陽の点の数（既定 12）');
   fperf.add(settings.perf, 'smoothRadius', { '7×7（既定）': 3, '5×5': 2, '3×3': 1 }).name('照り返しをならす範囲');
   fperf.add(settings.perf, 'traceHalf').name('光をたどる計算を 1 フレームおきにする');
+  settings.perf.cloudHalf ??= false;
+  settings.perf.cloudFewSteps ??= false;
+  settings.perf.cloudGroupSkip ??= false;
+  fperf.add(settings.perf, 'cloudHalf').name('窓越しの雲を半分の解像度で求める（光のふり・立体の雲。縁が少しやわらかくなる）');
+  fperf.add(settings.perf, 'cloudFewSteps').name('「簡単な立体」の雲を調べる回数を 12 から 8 に減らす');
+  fperf.add(settings.perf, 'cloudGroupSkip').name('雲の群れ方のうち 0 にした方の計算を飛ばす（見た目は変わらない）');
   fperf.add(settings.perf, 'spp', 1, 8, 1).name('1 フレームに追う光線の本数（1 画素あたり、既定 2）');
   fperf.add(settings, 'bounces', 0, 6, 1).name('照り返しの回数（既定 3。1〜2 でもほぼ同じ見た目）').listen();
   fperf.close();

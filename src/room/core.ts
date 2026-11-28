@@ -159,6 +159,8 @@ export interface TextureSet {
  */
 /** I：光のカーテンの筋を求める画像を、画面の縦横何分の 1 にするか（画素の数は 2 乗分の 1） */
 export const CURTAIN_DIV = 4;
+/** 窓越しに見える雲を小さい画像で求めるときの縮め方（縦横 1/n。perf.cloudHalf） */
+export const CLOUD_DIV = 2;
 
 export function shapeVariant(src: string, on: boolean, shell = false, cloud: CloudMethod = 'flat'): string {
   return src.replace(/^[ \t]*\/\/ #(shapes|noshapes|shell|noshell|cloudany|cloudlit|cloudvol)\n([\s\S]*?)^[ \t]*\/\/ #end\n/gm, (_m, kind: string, body: string) => {
@@ -349,6 +351,8 @@ export class RoomCore {
       uCloudOpacity: { value: 0.8 },
       uCurtTop: { value: new THREE.Vector4(3, 0.35, 0, 1) },            // I：真上の光の上端の高さ・左右の揺れ幅・揺れの進み・形
       uCloudGroup: { value: new THREE.Vector2(0.5, 0.5) },          // 雲の群れ方：まだら・かたまり（0〜1）
+      uCloudPerf: { value: new THREE.Vector3() },                   // 雲を軽くする切り替え（1 = オン）：半分の解像度で求める・簡単な立体の回数を減らす・使わない群れ方を飛ばす
+      uCloudDiv: { value: CLOUD_DIV },                              // 雲を半分の解像度で求めるときの画像の縮め方（縦横 1/n）
       uCirrusW: { value: 0.5 },                                      // 高い所の筋雲の筋の太さ（0 = 細い・1 = 太い）
       uCloudMode: { value: 0 },                                      // 窓越しに見える空の雲の描き方（0 = 2D、1 = 光のふり、2 = 粒、3 = ボリューム、4 = ボリューム＋多重散乱）
       uCloudVol: { value: new THREE.Vector4(800, 24, 0.5, 0.5) },      // 雲の層の厚さ（m）・ボリュームの歩数・細かい模様の強さ・高い所の筋雲の濃さ
@@ -962,6 +966,8 @@ export class RoomCore {
     // 窓越しに直接見える空の雲の描き方と、層の厚さ・歩数・細かい模様の強さ
     s.uCloudGroup.value.set(Math.min(1, Math.max(0, settings.cloudPatchy ?? 0.5)), Math.min(1, Math.max(0, settings.cloudClump ?? 0.5)));
     s.uCirrusW.value = Math.min(1, Math.max(0, settings.cloudCirrusWidth ?? 0.5));
+    const pf = settings.perf;
+    s.uCloudPerf.value.set(pf.cloudHalf ? 1 : 0, pf.cloudFewSteps ? 1 : 0, pf.cloudGroupSkip ? 1 : 0);
     s.uCloudMode.value = Math.max(0, CLOUD_METHODS.indexOf(settings.cloudMethod ?? 'flat'));
     s.uCloudVol.value.set(Math.max(50, settings.cloudThickM ?? 800), Math.min(64, Math.max(4, Math.round(settings.cloudSteps ?? 24))), Math.min(1, Math.max(0, settings.cloudDetail ?? 0.5)), Math.min(1, Math.max(0, settings.cloudCirrus ?? 0.5)));
     s.uGlintCloud.value = settings.glintCloud ? settings.glintCloudK : 0;

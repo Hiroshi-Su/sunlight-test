@@ -19,7 +19,12 @@ export async function initWebGpu(): Promise<Gpu | null> {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) return null;
     const timestamps = adapter.features.has('timestamp-query');
-    const device = await adapter.requestDevice({ requiredFeatures: timestamps ? ['timestamp-query'] : [] });
+    // room の画面に出す段階は、画像を 17 枚読む（既定の上限は 16）。GPU が許せば上限を上げる（許さなければ、雲を半分の解像度で求める切り替えが効かない）
+    const maxTex = adapter.limits.maxSampledTexturesPerShaderStage;
+    const device = await adapter.requestDevice({
+      requiredFeatures: timestamps ? ['timestamp-query'] : [],
+      ...(maxTex > 16 ? { requiredLimits: { maxSampledTexturesPerShaderStage: Math.min(maxTex, 32) } } : {}),
+    });
     return { device, format: navigator.gpu.getPreferredCanvasFormat(), timestamps, vendor: adapter.info?.vendor ?? '' };
   } catch {
     return null;

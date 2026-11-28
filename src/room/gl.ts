@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { GLSL_SIMPLEX3, glPass } from '../scenes/shader.ts';
 import type { SceneInstance } from '../scenes/types.ts';
-import { CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type RoomCore, type RoomFrame, CURTAIN_DIV, shapeVariant } from './core.ts';
+import { CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type RoomCore, type RoomFrame, CURTAIN_DIV, CLOUD_DIV, shapeVariant } from './core.ts';
 import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_TEX_PARTS, TEX_SURFACES, type RoomScreenImage } from './model.ts';
 import { MAX_FILLETS, MAX_ROOM_PRIMS } from './step.ts';
 import { MAX_SHELL_COLUMNS, MAX_SHELL_HOLES } from './step-shell.ts';
@@ -88,6 +88,8 @@ uniform float uCloudScale;   // 1 / 雲のかたまりの大きさ（1/m）
 uniform float uCloudAmount, uCloudContrast, uCloudOpacity;
 uniform vec2 uCloudGroup;    // 雲の群れ方：まだら（雲の多い所・晴れ間の多い所）・かたまり（1 つずつ分かれた塊）（0〜1）
 uniform float uCirrusW;      // 高い所の筋雲の筋の太さ（0 = 細い・1 = 太い）
+uniform vec3 uCloudPerf;    // 雲を軽くする切り替え：x = 半分の解像度で求める、y = 簡単な立体の回数を減らす、z = 使わない群れ方を飛ばす
+uniform float uCloudDiv;    // 雲を半分の解像度で求める画像の縮め方（縦横 1/n）
 uniform float uCloudMode;    // 窓越しに見える空の雲の描き方（0 = 2D、1 = 光のふり、2 = 粒、3 = ボリューム、4 = ボリューム＋多重散乱）
 uniform vec4 uCloudVol;      // 雲の層の厚さ（m）・ボリュームの歩数・細かい模様の強さ
 uniform float uGlintCloud;   // 海・水盤に映るきらめきを雲で弱める度合い（0 で弱めない）
@@ -1045,9 +1047,12 @@ vec2 cloudCellHash(vec2 c) { return fract(sin(vec2(dot(c, vec2(127.1, 311.7)), d
 // y = かたまり（升目ごとに大きさのちがう丸い塊を 1 つ置く。ボロノイ。塊の中心は時間でゆっくり動く）
 vec2 cloudGroups(vec2 q, vec3 off) {
   vec2 p = q + off.xy;
-  float g = snoise(vec3(p * 0.22 + vec2(31.7, 5.3), off.z * 0.25));
+  // 使わない群れ方を飛ばすときは、0 にした方を求めない（掛ける値が 0 なので見た目は変わらない）
+  bool skip = uCloudPerf.z > 0.5;
+  float g = skip && uCloudGroup.x <= 0.0 ? 0.0 : snoise(vec3(p * 0.22 + vec2(31.7, 5.3), off.z * 0.25));
   vec2 c = p * 0.8, i = floor(c), f = c - i;
   float k = 0.0;
+  if (skip && uCloudGroup.y <= 0.0) return vec2(g, k);
   for (int y = -1; y <= 1; y++) {
     for (int x = -1; x <= 1; x++) {
       vec2 o = vec2(float(x), float(y)), h = cloudCellHash(i + o);
@@ -1356,7 +1361,7 @@ vec4 cloudVolume(vec3 o, vec3 d) {
   vec4 cir = cloudCirrus(o, d);
   if (tb <= ta) return cir; // 雲の層より上にいる
   float len = min(tb - ta, uCloudVol.x * 4.0); // 地平線の近くは雲の中の道のりが長くなりすぎるので、厚さの 4 倍まで
-  int n = mode == 2 ? 12 : int(uCloudVol.y + 0.5);
+  int n = mode == 2 ? (uCloudPerf.y > 0.5 ? 8 : 12) : int(uCloudVol.y + 0.5);
   int nl = mode == 2 ? 2 : 4;
   bool detail = mode >= 3;
   float dt = len / float(n);
@@ -1403,6 +1408,19 @@ vec4 cloudVolume(vec3 o, vec3 d) {
 }
 // #end
 
+// 選んだ描き方（光のふり・立体）で求めた雲：rgb = 雲が足す光、a = 雲を通り抜ける割合
+vec4 cloudChosen(vec3 o, vec3 d) {
+  vec4 v = vec4(0.0, 0.0, 0.0, 1.0);
+  if (uCloudOn == 0 || d.y <= 0.0) return v;
+  // #cloudlit
+  v = cloudLit(o, d);
+  // #end
+  // #cloudvol
+  v = cloudVolume(o, d);
+  // #end
+  return v;
+}
+
 // 雲のある空：点 o から向き d（上向き）に見える空の明るさ（灯台の光も足す）
 vec3 cloudySky(vec3 o, vec3 d) {
   vec3 sky = skyRadiance(d) + lighthouseSky(o, d, 1e9);
@@ -1411,12 +1429,7 @@ vec3 cloudySky(vec3 o, vec3 d) {
   if (gCloudHQ && uCloudMode > 0.5) {
     // 選んだ描き方のコードだけをシェーダーに入れる（使わない描き方のコードがあるだけで、雲を出さないときも 1 フレームが約 1.3ms 遅くなった）
     if (!gCloudDone) {
-      // #cloudlit
-      gCloudVal = cloudLit(o, d);
-      // #end
-      // #cloudvol
-      gCloudVal = cloudVolume(o, d);
-      // #end
+      gCloudVal = cloudChosen(o, d);
       gCloudDone = true;
     }
     return sky * gCloudVal.a + gCloudVal.rgb;
@@ -2095,6 +2108,7 @@ ${common}
 ${causticRead}
 uniform sampler2D uAccum;
 uniform sampler2D uCurtTex;  // I：光のカーテンの筋（小さい画像で求めたもの。curtainFrag）
+uniform sampler2D uCloudTex; // 窓越しに見える雲（半分の解像度で求めたもの。cloudFrag）
 // 筋の画像を、まわりの画素と混ぜて読む（小さい画像の 1 画素の幅で 4 か所を読み、線形補間と合わせて約 3×3 画素をならす。
 // 点の位置をずらしたざらつきが、引き伸ばすと点の模様に見えるため）
 vec3 curtainBlur(vec2 uv) {
@@ -2111,6 +2125,16 @@ uniform float uSunPts;      // 直射日光を確かめる太陽の円盤の点�
 uniform mat4 uViewProj;
 in vec2 vUv;
 out vec4 fragColor;
+// 雲を半分の解像度で求めたときは、向き d の雲をその画像から読んで、この画素の雲にする（画面の外の向きは、これまでどおりその場で求める）
+void cloudFromHalf(vec3 d) {
+  if (uCloudPerf.x < 0.5 || gCloudDone || uCloudOn == 0 || uCloudMode < 0.5 || d.y <= 0.0) return;
+  vec4 c = uViewProj * vec4(d, 0.0); // 無限に遠い所が画面のどこに映るか
+  if (c.w <= 0.0) return;
+  vec2 uv = c.xy / c.w * 0.5 + 0.5;
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return;
+  gCloudVal = texture(uCloudTex, uv);
+  gCloudDone = true;
+}
 
 // ---- 水盤の魚・植物（段階 2 の前に描いた画像を読む。src/room/gpu.ts と同じ）----
 // uObjTex：物の直接の光（rgb）と、カメラからの道のり（a。水の中なら正、水の上なら負）。uObjAlb：物の色（rgb）と、物があるか（a）
@@ -2812,6 +2836,7 @@ vec3 subSample(vec2 q, vec3 ind) {
     float c = clamp(dot(-d, gn), 0.0, 1.0);
     w = glassFresnel(c);
     gCloudHQ = true; // ガラス越しに直接見える空：選んだ雲の描き方
+    cloudFromHalf(normalize(d + 0.5 * slope));
     vec3 lt = outsideRadiance(p, normalize(d + 0.5 * slope));
     if (uGlassWaveB[gf].x > 0.0 && uGlassWaveA[gf].x > 0.5) {
       float dd = 0.012 * uGlassWaveB[gf].x * 0.5;
@@ -2832,6 +2857,7 @@ vec3 subSample(vec2 q, vec3 ind) {
   }
   if (inWindow(f, p)) {
     gCloudHQ = !viaGlass; // 窓越しに直接見える空だけ、選んだ雲の描き方（ガラスに映った空は軽い計算）
+    if (!viaGlass) cloudFromHalf(d);
     vec3 r = col + outsideRadiance(p, d) + nightLights(p, d) + sunDisk(p, d);
     gCloudHQ = false;
     return r;
@@ -2932,6 +2958,20 @@ void main() {
   int fc; vec3 pc, dc;
   bool hit = primaryHit(px, fc, pc, dc);
   fragColor = vec4(curtainAir(uCamPos, dc, hit ? distance(uCamPos, pc) : 1e3, gl_FragCoord.xy), 1.0);
+}
+`;
+
+// 窓越しに見える雲（光のふり・立体）だけを、画面の縦横 1/uCloudDiv の画像で求める（perf.cloudHalf）。
+// 画素ごとのカメラの向きの雲を入れておき、画面に出す段階で、見える向きから読む。main だけを差し替える
+const cloudFrag = displayFrag.slice(0, displayFrag.indexOf('void main() {')) + /* glsl */ `
+void main() {
+  vec2 px = gl_FragCoord.xy * uCloudDiv;
+  gView = true;
+  gJit = fract(sin(dot(px, vec2(41.37, 289.13))) * 24634.6345);
+  vec2 ndc = px / uRes * 2.0 - 1.0;
+  vec4 v = uProjInv * vec4(ndc, 1.0, 1.0);
+  vec3 d = normalize((uCamWorld * vec4(v.xyz / v.w, 0.0)).xyz);
+  fragColor = cloudChosen(uCamPos, d);
 }
 `;
 
@@ -3093,6 +3133,9 @@ export class GlRoomRenderer implements RoomRenderer {
   /** I：光のカーテンの筋（画面の縦横 1/CURTAIN_DIV） */
   private readonly curtainTarget: THREE.WebGLRenderTarget;
   private readonly curtainMat: THREE.ShaderMaterial;
+  /** 窓越しに見える雲（画面の縦横 1/CLOUD_DIV。perf.cloudHalf のときだけ求める） */
+  private readonly cloudTarget: THREE.WebGLRenderTarget;
+  private readonly cloudMat: THREE.ShaderMaterial;
   private writeT: THREE.WebGLRenderTarget;
   private readonly causticTargets = new Map<number, THREE.WebGLRenderTarget>();
   private readonly traceMat: THREE.ShaderMaterial;
@@ -3140,6 +3183,7 @@ export class GlRoomRenderer implements RoomRenderer {
     this.readT = makeTarget();
     this.writeT = makeTarget();
     this.curtainTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
+    this.cloudTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
 
     // 光の揺らぎの画像（面ごと）
     for (const face of CAUSTIC_FACES) {
@@ -3176,9 +3220,11 @@ export class GlRoomRenderer implements RoomRenderer {
       ...shared, ...causticUniforms, uAccum: { value: this.readT.texture }, ...core.display,
       uObjTex: { value: this.fishTarget.textures[0] }, uObjAlb: { value: this.fishTarget.textures[1] }, uObjShadow: { value: this.fishShadowTarget.texture },
       uCurtTex: { value: this.curtainTarget.texture },
+      uCloudTex: { value: this.cloudTarget.texture },
     });
     // 光のカーテンの段は、画面に出す段階と同じ値を使う（自分が書く画像は読まない）
-    this.curtainMat = material(vert, curtainFrag, { ...this.displayMat.uniforms, uCurtTex: { value: null } });
+    this.curtainMat = material(vert, curtainFrag, { ...this.displayMat.uniforms, uCurtTex: { value: null }, uCloudTex: { value: null } });
+    this.cloudMat = material(vert, cloudFrag, { ...this.displayMat.uniforms, uCurtTex: { value: null }, uCloudTex: { value: null } });
     const raw = (vertexShader: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): THREE.RawShaderMaterial =>
       new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell, core.cloudMethod), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell, core.cloudMethod), uniforms, side: THREE.DoubleSide });
     // 描く物ごとの値（描く前に書き換える。両方の材質で同じ物を参照する）
@@ -3232,6 +3278,7 @@ export class GlRoomRenderer implements RoomRenderer {
     this.writeT.setSize(w, h);
     this.fishTarget.setSize(w, h);
     this.curtainTarget.setSize(Math.max(1, Math.ceil(w / CURTAIN_DIV)), Math.max(1, Math.ceil(h / CURTAIN_DIV)));
+    this.cloudTarget.setSize(Math.max(1, Math.ceil(w / CLOUD_DIV)), Math.max(1, Math.ceil(h / CLOUD_DIV)));
   }
 
   render(frame: RoomFrame): void {
@@ -3285,6 +3332,14 @@ export class GlRoomRenderer implements RoomRenderer {
       this.curtainMat.uniforms['uAccum']!.value = this.readT.texture;
       this.quad.material = this.curtainMat;
       renderer.setRenderTarget(this.curtainTarget);
+      renderer.render(this.quadScene, this.quadCam);
+    }
+
+    // 窓越しに見える雲を、小さい画像で求める（半分の解像度にするときだけ）
+    if (sh.uCloudPerf.value.x > 0.5 && sh.uCloudOn.value > 0 && sh.uCloudMode.value > 0.5) {
+      this.cloudMat.uniforms['uAccum']!.value = this.readT.texture;
+      this.quad.material = this.cloudMat;
+      renderer.setRenderTarget(this.cloudTarget);
       renderer.render(this.quadScene, this.quadCam);
     }
 
@@ -3399,6 +3454,8 @@ export class GlRoomRenderer implements RoomRenderer {
     this.writeT.dispose();
     this.curtainTarget.dispose();
     this.curtainMat.dispose();
+    this.cloudTarget.dispose();
+    this.cloudMat.dispose();
     for (const rt of this.causticTargets.values()) rt.dispose();
     this.screenTarget.dispose();
     this.skyTex.value.dispose();

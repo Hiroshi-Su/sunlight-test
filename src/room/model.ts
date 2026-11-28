@@ -192,9 +192,15 @@ export interface PerfSettings {
   traceHalf: boolean;
   /** 1 フレームで 1 画素あたり追う光線の本数（1〜8。URL の ?spp= があればそれを使う） */
   spp: number;
+  /** 窓越しに見える雲（光のふり・立体）を、画面の縦横半分の画像で求めて引き伸ばす（雲の計算が約 1/4。縁が少しやわらかくなる） */
+  cloudHalf?: boolean;
+  /** 「簡単な立体」の雲で、雲の層の中を調べる回数を 12 から 8 に減らす（濃淡が少し粗くなる） */
+  cloudFewSteps?: boolean;
+  /** 雲の群れ方（まだら・かたまり）のうち、0 にした方の計算を飛ばす（見た目は変わらない） */
+  cloudGroupSkip?: boolean;
 }
 
-export const PERF_DEFAULTS: PerfSettings = { subsample4: true, sunPoints: 12, smoothRadius: 3, traceHalf: false, spp: 2 };
+export const PERF_DEFAULTS: PerfSettings = { subsample4: true, sunPoints: 12, smoothRadius: 3, traceHalf: false, spp: 2, cloudHalf: false, cloudFewSteps: false, cloudGroupSkip: false };
 
 export const SEA_HORIZONS = ['flat', 'real'] as const;
 export type SeaHorizon = (typeof SEA_HORIZONS)[number];
