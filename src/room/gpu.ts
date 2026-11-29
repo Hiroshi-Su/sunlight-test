@@ -433,6 +433,11 @@ fn shellMember(p: vec3f, d: vec3f, ds: f32, sp: f32) -> f32 {
   }
   return best;
 }
+// 窓の縁（which = 1）・床の穴の縁（which = 0）までの符号付きの距離。select は両方を計算するので、if で片方だけ求める
+fn shellEdgeF(p: vec3f, which: i32) -> f32 {
+  if (which == 0) { return shellHoleF(p.xz); }
+  return shellWinF(p.xy);
+}
 fn shellSolid(o: vec3f, d: vec3f, e0: Exit) -> Exit {
   let p = o + d * e0.t;
   let which = select(select(2, 1, abs(p.x) <= u.uShellP.w), 0, e0.face >= 1096);
@@ -454,7 +459,7 @@ fn shellSolid(o: vec3f, d: vec3f, e0: Exit) -> Exit {
   if (which < 2) {
     // 縁から十分遠ければ確かめない。確かめる所の数は、厚みの中で横に進む長さ 6cm ごとに 1 つ（src/room/gl.ts と同じ）
     var a = 0.0;
-    let f0 = select(shellWinF(p.xy), shellHoleF(p.xz), which == 0);
+    let f0 = shellEdgeF(p, which);
     if (f0 < 0.0) { return e0; }
     let travel = L * length(select(d.xy, d.xz, which == 0));
     if (f0 <= 2.0 * travel + 0.01) {
@@ -462,13 +467,13 @@ fn shellSolid(o: vec3f, d: vec3f, e0: Exit) -> Exit {
       for (var k = 1; k <= N; k++) {
         let tk = L * f32(k) / f32(N);
         let q = p + d * tk;
-        if (select(shellWinF(q.xy), shellHoleF(q.xz), which == 0) < 0.0) {
+        if (shellEdgeF(q, which) < 0.0) {
           var b = tk;
           // カメラの光線だけ縁を詰める
           for (var j = 0; j < select(0, i32(u.uShellIt.w), gPrecise); j++) {
             let m = 0.5 * (a + b);
             let qm = p + d * m;
-            if (select(shellWinF(qm.xy), shellHoleF(qm.xz), which == 0) < 0.0) { b = m; } else { a = m; }
+            if (shellEdgeF(qm, which) < 0.0) { b = m; } else { a = m; }
           }
           e = max(b, 1e-4);
           break;
@@ -736,7 +741,11 @@ fn inWindow(face: i32, p: vec3f) -> bool {
   // #end
   return inWindow1(face, p) || inWindow2(face, p) || isOpen(face) || isGlass(face, p);
 }
-fn windowIndex(face: i32, p: vec3f) -> i32 { return select(select(0, 1, inWindow1(face, p)), 2, inWindow2(face, p)); }
+fn windowIndex(face: i32, p: vec3f) -> i32 {
+  if (inWindow2(face, p)) { return 2; }
+  if (inWindow1(face, p)) { return 1; }
+  return 0;
+}
 
 // ---- ガラスの表面の形とプリズム（src/room/gl.ts と同じ）----
 var<private> GLASS_W: array<vec3f, 6> = array<vec3f, 6>(vec3f(0.3, 1.0, 0.0), vec3f(1.4, 0.73, 1.7), vec3f(2.5, 1.31, 3.1), vec3f(3.6, 0.58, 4.4), vec3f(4.7, 1.12, 0.9), vec3f(5.6, 0.87, 2.6));
@@ -787,7 +796,8 @@ fn glassSunFactor(p: vec3f, l: vec3f, caustic: bool) -> vec3f {
     let det = (1.0 + a * w1.H.x) * (1.0 + a * w1.H.y) - a * a * w1.H.z * w1.H.z;
     let blur = 3.1416 * e.t * 0.0093 / max(u.uGlassWaveA[f].y, 1e-3);
     let I = mix(1.0, min(1.0 / max(abs(det), 0.06), 8.0), exp(-blur * blur));
-    let c = select(glassHue(s), vec3f(1.0), ns == 1);
+    var c = vec3f(1.0);
+    if (ns != 1) { c = glassHue(s); }
     sum += c * I;
     wsum += c;
   }
@@ -1023,7 +1033,10 @@ fn cloudOnly(p: vec3f) -> f32 {
 }
 // 点 p（面の上）に届く日差しの、雲と I の光のカーテンを通り抜ける割合。H 主体で融合するときは、面にカーテンの影を出さない
 fn cloudTrans(p: vec3f) -> f32 {
-  return select(curtainMask(p), 1.0, u.uCurtFuse > 1.5 || curtAbove()) * cloudOnly(p);
+  // select は両方を計算するので、if で使う方だけ求める（src/room/gl.ts の ? : と同じ）
+  var m = 1.0;
+  if (!(u.uCurtFuse > 1.5 || curtAbove())) { m = curtainMask(p); }
+  return m * cloudOnly(p);
 }
 // 海・水盤に映るきらめきに掛ける、雲の通り抜け（uGlintCloud で弱め方を変える。0 で雲があっても弱めない）
 fn glintTrans(p: vec3f) -> f32 { return mix(1.0, cloudTrans(p), u.uGlintCloud); }
@@ -1547,11 +1560,14 @@ fn curtReach(p: vec3f) -> bool { return u.uCurtSrc.y > 0.5 || seesOutside(p, vec
 // I を真上の別の光にしたとき、面の点 p（向き n）が受ける光（src/room/gl.ts と同じ）
 fn curtainLightAvg(p: vec3f, n: vec3f) -> vec3f {
   if (u.uCurtOn < 0.5 || n.y <= 0.0 || !curtReach(p)) { return vec3f(0.0); }
-  return u.uCurtE * (select(curtSheetAvg(), 1.0, u.uCurtFuse > 1.5) * n.y);
+  var a = 1.0;
+  if (u.uCurtFuse <= 1.5) { a = curtSheetAvg(); }
+  return u.uCurtE * (a * n.y);
 }
 fn curtainLightBase(p: vec3f, n: vec3f) -> vec3f {
   if (u.uCurtOn < 0.5 || !curtAbove() || n.y <= 0.0) { return vec3f(0.0); }
-  let m = select(curtainMask(p), 1.0, u.uCurtFuse > 1.5);
+  var m = 1.0;
+  if (u.uCurtFuse <= 1.5) { m = curtainMask(p); }
   if (m <= 0.002 || !curtReach(p)) { return vec3f(0.0); }
   return u.uCurtE * (m * n.y);
 }
@@ -2386,10 +2402,13 @@ fn curtainAir(o: vec3f, d: vec3f, tmax0: f32, px: vec2f) -> vec3f {
   for (var i = 0; i < 32; i++) {
     if (i >= ns) { break; }
     let x = o + d * (t0 + (f32(i) + j) * dt);
-    var m = curtainMask(x) * select(cloudOnly(x), 1.0, above);
+    var m = curtainMask(x);
+    if (!above) { m *= cloudOnly(x); }
     if (fadeLen > 0.0) { m *= smoothstep(top, top - fadeLen, x.y); }
     var reach = false;
-    if (m > 0.002) { reach = select(seesOutside(x, u.uSunDir), curtReach(x), above); }
+    if (m > 0.002) {
+      if (above) { reach = curtReach(x); } else { reach = seesOutside(x, u.uSunDir); }
+    }
     if (reach) {
       if (u.uCurtFuse > 0.5) { col += m * shimmer(x, vec3f(0.0, 1.0, 0.0)); } else { sum += m; }
     }
