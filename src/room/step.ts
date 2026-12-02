@@ -13,6 +13,7 @@
 
 import { lastNumbers, lengthUnitM, readEntities, refs } from './step-entities.ts';
 import { type Shell, bsplineCurvePoints, readShellRoom } from './step-shell.ts';
+import { type Band, readBandRoom } from './step-band.ts';
 
 export type Vec3 = [number, number, number];
 
@@ -53,6 +54,8 @@ export interface RoomMesh {
   frame: Frame | null;
   /** 曲面の部屋（自由曲面でできた、平面が U の字の部屋）を式で描くときの形（src/room/step-shell.ts）。そのときは prims・fillets・frame は空。ふつうの部屋は null */
   shell: Shell | null;
+  /** 横と奥の後ろ側に、床から天井までのガラスの帯がある部屋のとき：帯の範囲（src/room/step-band.ts）。ないときは省く */
+  band?: Band;
   /** 部品ごとの STEP の部屋のとき：部品の名前（ファイル名から拡張子を除いたもの。面の part の番号の順）。1 つのファイルの部屋は空か省く */
   parts?: string[];
   /** 床のくぼみ（水盤）の面の部品の番号（水盤の底・床に、その部品の画像を貼るため） */
@@ -530,6 +533,8 @@ export interface StepFace {
   inward: Vec3;
   /** outer = 壁の厚みの外側（光の計算では捨てる）、pit = 床のくぼみ（水盤にして面は使わない）、room = それ以外（光の計算に使う） */
   kind: 'outer' | 'pit' | 'room';
+  /** 曲面（B スプライン）の面を、曲面の式から細かく取って三角形にしたもの（3 点ずつ）。ないときは輪を平らにつないで描く */
+  tris?: Vec3[];
 }
 
 /** STEP の文字列から、部屋の面の一覧を作る。部品ごとに分かれた STEP は、文字列の一覧で渡す */
@@ -551,6 +556,9 @@ function readStepRoom(text: string | string[]): { mesh: RoomMesh; raw: StepFace[
   const texts = typeof text === 'string' ? [text] : text;
   // 部品に名前のある、自由曲面の部屋：式で描く形にする
   if (texts.length === 1) {
+    // 角の丸い長方形で、奥と横の後ろ側がガラスの帯の部屋：四角い部屋 ＋ 縦の角の丸みで描く（自由曲面の式より軽い）
+    const band = readBandRoom(texts[0]!);
+    if (band) return band;
     const shell = readShellRoom(texts[0]!);
     if (shell) return shell;
   }

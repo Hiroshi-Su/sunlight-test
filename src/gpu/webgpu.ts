@@ -274,6 +274,9 @@ export class GpuTimestamps {
   private readonly readBacks: { buf: GPUBuffer; busy: boolean }[];
   private current: { buf: GPUBuffer; busy: boolean } | null = null;
   private readonly samples = new Map<string, number[]>();
+  private used = new Set<string>();
+  private generation = 0;
+  private disposed = false;
 
   constructor(device: GPUDevice, labels: string[]) {
     this.device = device;
@@ -286,6 +289,8 @@ export class GpuTimestamps {
 
   /** このフレームで計るか決める（計らないときは undefined を返すので、描くときに渡さなければよい） */
   begin(): boolean {
+    this.used.clear();
+    if (this.disposed) return false;
     this.current = this.readBacks.find((r) => !r.busy) ?? null;
     return this.current !== null;
   }
@@ -293,6 +298,8 @@ export class GpuTimestamps {
   writes(label: string): GPURenderPassTimestampWrites | undefined {
     if (!this.current) return undefined;
     const i = this.labels.indexOf(label);
+    if (i < 0 || this.used.has(label)) throw new Error(`Invalid or duplicate GPU timing label: ${label}`);
+    this.used.add(label);
     return { querySet: this.querySet, beginningOfPassWriteIndex: i * 2, endOfPassWriteIndex: i * 2 + 1 };
   }
 
@@ -309,19 +316,33 @@ export class GpuTimestamps {
     if (!r) return;
     this.current = null;
     r.busy = true;
+    const used = new Set(this.used);
+    const generation = this.generation;
     void r.buf.mapAsync(GPUMapMode.READ).then(() => {
       const t = new BigInt64Array(r.buf.getMappedRange().slice(0));
       r.buf.unmap();
       r.busy = false;
+      if (this.disposed || generation !== this.generation) return;
       this.labels.forEach((label, i) => {
+        if (!used.has(label)) return;
         const ms = Number(t[i * 2 + 1]! - t[i * 2]!) / 1e6;
-        if (!(ms > 0 && ms < 1000)) return;
+        if (!(ms >= 0 && ms < 1000)) return;
         const arr = this.samples.get(label) ?? [];
         arr.push(ms);
         if (arr.length > WINDOW) arr.shift();
         this.samples.set(label, arr);
       });
     }).catch(() => { r.busy = false; });
+  }
+
+  reset(): void { this.generation++; this.samples.clear(); }
+
+  dispose(): void {
+    this.disposed = true;
+    this.reset();
+    this.querySet.destroy();
+    this.resolve.destroy();
+    for (const r of this.readBacks) r.buf.destroy();
   }
 
   stats(label: string): { avg: number; max: number } | null {

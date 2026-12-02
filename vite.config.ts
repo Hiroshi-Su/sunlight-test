@@ -1,10 +1,12 @@
-import { renameSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type Plugin, defineConfig } from 'vite';
 import { ConfigError, parseVisualsConfig } from './src/config.ts';
+import { liveWeather, parseMetCache } from './src/met-norway.ts';
 
 export const DEV_SAVE_VISUALS = '/__save-visuals';
 export const DEV_SAVE_ROOM = '/__save-room';
+export const DEV_WEATHER = '/__weather';
 
 // 開発サーバー限定：visuals モードのパネルから config/visuals.json に保存する（Electron では IPC で保存）
 function saveVisualsPlugin(): Plugin {
@@ -64,8 +66,30 @@ function saveRoomPlugin(): Plugin {
   };
 }
 
+// 開発サーバー限定：アプリ（Electron）が MET Norway から取って保存した答え（data/weather-cache.json）から、今の時刻の値を返す。
+// ブラウザでは天気がメイン側から届かないので、検証モード・room の「天気の値」で見られるようにする（src/ui/weather-values.ts）。
+// ここからは MET Norway に取りに行かない（取りに行くのはアプリだけ。利用の決まりと間隔を守るため）。ファイルがない・24 時間より古いときは null
+function weatherPlugin(): Plugin {
+  return {
+    name: 'soracity-weather',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use(DEV_WEATHER, (req, res) => {
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(); return; }
+        let cache = parseMetCache(null);
+        try {
+          cache = parseMetCache(JSON.parse(readFileSync(resolve(server.config.root, 'data/weather-cache.json'), 'utf8')));
+        } catch { /* ファイルがない・壊れている：値なし */ }
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(JSON.stringify(liveWeather(cache, Date.now())));
+      });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [saveVisualsPlugin(), saveRoomPlugin()],
+  plugins: [saveVisualsPlugin(), saveRoomPlugin(), weatherPlugin()],
   // 部屋の形だけを見るページ（room-structure.html）もビルドに入れる
   build: { target: 'es2022', chunkSizeWarningLimit: 1000, rollupOptions: { input: { main: 'index.html', structure: 'room-structure.html' } } },
   // .env の値のうち、画面側に渡すもの（SORACITY_ で始まる名前。src/config.ts の ENV_KEYS）

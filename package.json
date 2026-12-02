@@ -16,6 +16,10 @@
     "app:visuals": "npm run build && node scripts/launch.ts --mode=visuals",
     "app:room": "npm run build && node scripts/launch.ts --mode=room",
     "app:kiosk": "npm run build && node scripts/launch.ts --mode=kiosk",
+    "app:kiosk:fit": "npm run build && node scripts/launch.ts --mode=kiosk --kiosk-size=fit",
+    "app:kiosk:tri": "npm run build && node scripts/launch.ts --mode=kiosk --kiosk-layout=tri",
+    "app:kiosk:center": "npm run build && node scripts/launch.ts --mode=kiosk --kiosk-layout=tri-center",
+    "app:kiosk:center-fit": "npm run build && node scripts/launch.ts --mode=kiosk --kiosk-layout=tri-center-fit",
     "app:forever": "npm run build && node scripts/supervise.ts",
     "logs": "node scripts/log-summary.ts"
   },

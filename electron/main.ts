@@ -59,6 +59,14 @@ if (argMode !== undefined && !isMode(argMode)) {
   process.exit(EXIT_CONFIG_ERROR);
 }
 let mode: AppMode = argMode ?? appConfig.mode;
+// kiosk のウィンドウの大きさ（--kiosk-size=fit で config/app.json の kioskSize を上書き）
+const argKioskSize = process.argv.find((a) => a.startsWith('--kiosk-size='))?.split('=')[1];
+const kioskFit = (argKioskSize ?? appConfig.kioskSize) === 'fit';
+// kiosk の絵の並べ方（--kiosk-layout=tri で config/app.json の kioskLayout を上書き）。tri はウィンドウを 3840×2160（16:9）にする
+const argKioskLayout = process.argv.find((a) => a.startsWith('--kiosk-layout='))?.split('=')[1];
+// tri・tri-wide・tri-cams・tri-center（tri の出し方。src/main.ts の TRI_MODES）
+const kioskLayout = argKioskLayout ?? appConfig.kioskLayout;
+const kioskTri = kioskLayout.startsWith('tri');
 
 // ---- ログ（1 日 1 ファイルの JSON Lines。日付は現地時刻）----
 const logDir = isAbsolute(appConfig.logDir) ? appConfig.logDir : join(ROOT, appConfig.logDir);
@@ -112,7 +120,17 @@ let beatSeen = false;
 // 読み込みの直後の猶予。room モードを Windows の WebGPU で初めて開くと、シェーダーの組み立てに約 40 秒かかって描画が止まる
 // （2 回目からは保存されて一瞬）。その間に復帰処理を走らせると、組み立てがやり直しになって終わらない
 const GRACE_MS = appConfig.startupGraceSec * 1000;
-const pageUrl = (): string => `app://soracity/index.html?mode=${mode}`;
+const pageUrl = (): string => `app://soracity/index.html?mode=${mode}${mode === 'kiosk' ? `&kiosk=${appConfig.kioskContent}${kioskFit ? '&kioskSize=fit' : ''}${kioskTri ? `&layout=${kioskLayout}` : ''}` : ''}`;
+
+// kiosk のウィンドウの位置と大きさ。fit のときは、window の位置にあるディスプレイの横幅に合わせ、縦は展示と同じ 32:9 にして上下の真ん中に置く
+function kioskBounds(): { x: number; y: number; width: number; height: number } {
+  const w = appConfig.window;
+  // tri（FHD 3 面を 4K の 4 分割に入れる）は 3840×2160
+  if (!kioskFit) return kioskTri ? { x: w.x, y: w.y, width: 3840, height: 2160 } : { x: w.x, y: w.y, width: w.width, height: w.height };
+  const b = screen.getDisplayNearestPoint({ x: w.x, y: w.y }).bounds;
+  const height = Math.min(b.height, Math.round(b.width * (kioskTri ? 2160 : 1080) / 3840));
+  return { x: b.x, y: b.y + Math.round((b.height - height) / 2), width: b.width, height };
+}
 
 function createWindow(): void {
   const common: BrowserWindowConstructorOptions = {
@@ -127,11 +145,13 @@ function createWindow(): void {
     },
   };
   const w = appConfig.window;
+  const kb = kioskBounds();
   const created = mode === 'kiosk'
     ? new BrowserWindow({
       ...common,
-      x: w.x, y: w.y, width: w.width, height: w.height,
-      frame: false, resizable: false, movable: false, fullscreenable: false,
+      ...kb,
+      // 枠がないので、ふだんはつかむ所がなく動かない。M キーで出す「移動」の帯（src/ui/kiosk.ts）をドラッグしたときだけ動く
+      frame: false, resizable: false, movable: true, fullscreenable: false,
       enableLargerThanScreen: true, hasShadow: false,
     })
     : new BrowserWindow({ ...common, width: 1600, height: mode === 'visuals' || mode === 'room' || mode === 'site' ? 1100 : 1000 });
@@ -139,7 +159,7 @@ function createWindow(): void {
 
   created.once('ready-to-show', () => {
     if (mode === 'kiosk') {
-      created.setBounds({ x: w.x, y: w.y, width: w.width, height: w.height });
+      created.setBounds(kb);
       if (w.alwaysOnTop) created.setAlwaysOnTop(true, 'screen-saver');
     }
     created.show();
@@ -185,6 +205,15 @@ function createWindow(): void {
     if (now - (recentConsole.get(message) ?? 0) < 60000) return;
     recentConsole.set(message, now);
     log('renderer-console', { level, message: message.slice(0, 500) });
+  });
+
+  // 新しいウィンドウは、パネルを別に出すもの（src/ui/kiosk.ts、Ctrl / ⌘ + Shift + P）だけを開く。
+  // 展示のウィンドウはいちばん上（screen-saver）に置くので、パネルはそのさらに上に置く（操作用のモニターがないときも見えるように）
+  wc.setWindowOpenHandler(({ frameName }) => (frameName === 'soracity-panel'
+    ? { action: 'allow', overrideBrowserWindowOptions: { width: 440, height: 1000, autoHideMenuBar: true, backgroundColor: '#17171c', title: 'Soracity パネル' } }
+    : { action: 'deny' }));
+  wc.on('did-create-window', (child) => {
+    if (mode === 'kiosk' && w.alwaysOnTop) child.setAlwaysOnTop(true, 'screen-saver', 1);
   });
 
   wc.on('before-input-event', (e, input) => {

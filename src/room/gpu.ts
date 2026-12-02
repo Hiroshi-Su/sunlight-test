@@ -3,11 +3,13 @@
 //
 // 座標の向きの違い：WebGL の gl_FragCoord は左下が原点、WebGPU の画素の位置は左上が原点。
 // 計算は WebGL と同じ向き（下から上）で行い、画像を読み書きするところだけ上下を入れ替える（accumAt・causTex・screenLight）
+import { EmptyTargetCache, ROOM_PASSES, type RoomPerfReport, specFlagValues, specializeFlags } from './perf.ts';
+import { GpuTimestamps } from '../gpu/webgpu.ts';
 import * as THREE from 'three';
 import { type Layout, buildLayout, writeLayout } from '../gpu/layout.ts';
 import { FULLSCREEN_VS, FullscreenPipeline, type Gpu, MipGenerator, configureCanvas, textureCache } from '../gpu/webgpu.ts';
 import { WGSL_SIMPLEX3 } from '../scenes/shader.ts';
-import { MAX_DRAW_OBJECTS, CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type CausticPass, type RoomCore, type RoomFrame, CURTAIN_DIV, CLOUD_DIV, shapeVariant } from './core.ts';
+import { MAX_DRAW_OBJECTS, CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type CausticPass, type RoomCore, type RoomFrame, CURTAIN_DIV, shapeVariant } from './core.ts';
 import type { RoomRenderer } from './gl.ts';
 import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_TEX_PARTS, TEX_SURFACES, type RoomScreenImage } from './model.ts';
 import { MAX_FILLETS, MAX_ROOM_PRIMS } from './step.ts';
@@ -53,8 +55,10 @@ fn poolSeaInflow(p: vec2f) -> f32 {
   if (u.uPoolSea < 1.5) { return 0.0; }
   let m = u32(u.uPoolSeaMask + 0.5);
   var dm = 1e9;
-  if ((m & 1u) != 0u) { dm = min(dm, u.uRoomMax.x - p.x); }
-  if ((m & 2u) != 0u) { dm = min(dm, p.x - u.uRoomMin.x); }
+  // 窓の帯の部屋（64）：横は帯の手前の端（z = uBand.y）より奥だけがつながるので、手前ではその端までの距離も足す
+  let dz = select(0.0, max(p.y - u.uBand.y, 0.0), (m & 64u) != 0u);
+  if ((m & 1u) != 0u) { dm = min(dm, length(vec2f(u.uRoomMax.x - p.x, dz))); }
+  if ((m & 2u) != 0u) { dm = min(dm, length(vec2f(p.x - u.uRoomMin.x, dz))); }
   if ((m & 16u) != 0u) { dm = min(dm, u.uRoomMax.z - p.y); }
   if ((m & 32u) != 0u) { dm = min(dm, p.y - u.uRoomMin.z); }
   return exp(-max(dm, 0.0) / u.uPoolSeaReach);
@@ -90,8 +94,11 @@ fn poolSeaWall(o: vec3f, d: vec3f) -> vec2f {
   let m = u32(u.uPoolSeaMask + 0.5);
   var r = vec2f(1e9, -1.0);
   if (u.uPoolSea < 0.5) { return r; }
-  if ((m & 1u) != 0u && d.x > 1e-6) { let t = (u.uRoomMax.x - o.x) / d.x; if (t < r.x) { r = vec2f(t, 0.0); } }
-  if ((m & 2u) != 0u && d.x < -1e-6) { let t = (u.uRoomMin.x - o.x) / d.x; if (t < r.x) { r = vec2f(t, 1.0); } }
+  // 窓の帯の部屋（64）：横は帯の手前の端より奥で抜けるときだけ。ガラスの色は帯（奥）のもの
+  let bz = select(1e9, u.uBand.y, (m & 64u) != 0u);
+  let bf = select(0.0, 5.0, (m & 64u) != 0u);
+  if ((m & 1u) != 0u && d.x > 1e-6) { let t = (u.uRoomMax.x - o.x) / d.x; if (t < r.x && o.z + d.z * t < bz) { r = vec2f(t, max(bf, 0.0)); } }
+  if ((m & 2u) != 0u && d.x < -1e-6) { let t = (u.uRoomMin.x - o.x) / d.x; if (t < r.x && o.z + d.z * t < bz) { r = vec2f(t, max(bf, 1.0)); } }
   if ((m & 16u) != 0u && d.z > 1e-6) { let t = (u.uRoomMax.z - o.z) / d.z; if (t < r.x) { r = vec2f(t, 4.0); } }
   if ((m & 32u) != 0u && d.z < -1e-6) { let t = (u.uRoomMin.z - o.z) / d.z; if (t < r.x) { r = vec2f(t, 5.0); } }
   return r;
@@ -728,18 +735,41 @@ fn isOpen(face: i32) -> bool {
   if (face < 8) { return (u32(u.uOpenMask + 0.5) & (1u << u32(face))) != 0u; }
   return face >= 1024 && face < 1056 && (u32(u.uFilletOpen + 0.5) & (1u << u32((face - 1024) >> 3u))) != 0u;
 }
+// 窓の帯の中か（src/room/gl.ts と同じ）
+fn inBand(face: i32, p: vec3f) -> bool {
+  let wall = face == 0 || face == 1 || face == 5 || (face >= 1024 && face < 1056);
+  if (!wall || p.z >= u.uBand.y || p.y <= u.uBand.z || p.y >= u.uBand.w) { return false; }
+  let r = select(u.uBandR.y, u.uBandR.x, p.y > 0.5 * (u.uBand.z + u.uBand.w));
+  let c = vec2f(u.uBand.y - r, clamp(p.y, u.uBand.z + r, u.uBand.w - r));
+  return p.z <= c.x || distance(vec2f(p.z, p.y), c) <= r;
+}
+// 窓の帯のうち、窓枠の穴の中（ガラスの入る所）
+fn inBandHole(face: i32, p: vec3f) -> bool { return inBand(face, p) && p.z < u.uBandF.x && p.y > u.uBandF.y && p.y < u.uBandF.z; }
 fn isGlass(face: i32, p: vec3f) -> bool {
   // #shell
   if (face >= 1088) { return (u32(u.uGlassMask + 0.5) & (1u << u32(dirOf(face)))) != 0u && shellOpen(face, p); }
   // #end
+  // #band
+  // 窓の帯のある部屋：帯だけがガラス（src/room/gl.ts と同じ。先頭で抜ける形にしない）
+  // 開口のうち、窓枠の穴の中がガラス。パネルの「ガラスの壁」の「奥」で帯全体を切り替える（src/room/gl.ts と同じ）
+  return (u32(u.uGlassMask + 0.5) & 32u) != 0u && inBandHole(face, p);
+  // #end
+  // #noband
   return face < 8 && (u32(u.uGlassMask + 0.5) & (1u << u32(face))) != 0u && !isOpen(face) && !inWindow1(face, p) && !inWindow2(face, p);
+  // #end
 }
 
 fn inWindow(face: i32, p: vec3f) -> bool {
   // #shell
   if (face >= 1088) { return shellOpen(face, p); }
   // #end
+  // #band
+  // 窓の帯の窓枠の穴は、ガラスがあってもなくても外へ抜ける（src/room/gl.ts と同じ）
+  return inWindow1(face, p) || inWindow2(face, p) || isOpen(face) || inBandHole(face, p);
+  // #end
+  // #noband
   return inWindow1(face, p) || inWindow2(face, p) || isOpen(face) || isGlass(face, p);
+  // #end
 }
 fn windowIndex(face: i32, p: vec3f) -> i32 {
   if (inWindow2(face, p)) { return 2; }
@@ -749,9 +779,30 @@ fn windowIndex(face: i32, p: vec3f) -> i32 {
 
 // ---- ガラスの表面の形とプリズム（src/room/gl.ts と同じ）----
 var<private> GLASS_W: array<vec3f, 6> = array<vec3f, 6>(vec3f(0.3, 1.0, 0.0), vec3f(1.4, 0.73, 1.7), vec3f(2.5, 1.31, 3.1), vec3f(3.6, 0.58, 4.4), vec3f(4.7, 1.12, 0.9), vec3f(5.6, 0.87, 2.6));
+// #band
+// 窓の帯のガラスの模様は、帯に沿って測った長さで貼る（src/room/gl.ts の bandArc と同じ）
+struct BandArc { u: f32, tu: vec3f }
+fn bandArc(p: vec3f) -> BandArc {
+  let c = u.uFilletC[0];
+  let R = u.uFilletR[0].x;
+  let cx = abs(c.x);
+  let ax = abs(p.x);
+  var r = BandArc(0.0, vec3f(0.0));
+  if (p.z >= c.z) { r = BandArc(cx + R * 1.5707963 + (p.z - c.z), vec3f(0.0, 0.0, 1.0)); }
+  else if (ax <= cx) { r = BandArc(ax, vec3f(1.0, 0.0, 0.0)); }
+  else { let th = atan2(ax - cx, c.z - p.z); r = BandArc(cx + R * th, vec3f(cos(th), 0.0, sin(th))); }
+  if (p.x < 0.0) { r.u = -r.u; r.tu.z = -r.tu.z; }
+  return r;
+}
+fn glassUV(f: i32, p: vec3f) -> vec2f { return vec2f(bandArc(p).u, p.y); }
+fn glassTu(f: i32, p: vec3f) -> vec3f { return bandArc(p).tu; }
+fn glassTv(f: i32, p: vec3f) -> vec3f { return vec3f(0.0, 1.0, 0.0); }
+// #end
+// #noband
 fn glassUV(f: i32, p: vec3f) -> vec2f { return select(select(p.xy, p.xz, f == 2), p.zy, f == 0 || f == 1); }
-fn glassTu(f: i32) -> vec3f { return select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), f == 0 || f == 1); }
-fn glassTv(f: i32) -> vec3f { return select(vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), f == 2); }
+fn glassTu(f: i32, p: vec3f) -> vec3f { return select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), f == 0 || f == 1); }
+fn glassTv(f: i32, p: vec3f) -> vec3f { return select(vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), f == 2); }
+// #end
 struct GlassWave { g: vec2f, H: vec3f }
 fn glassWaves(f: i32, q: vec2f) -> GlassWave {
   var r = GlassWave(vec2f(0.0), vec3f(0.0));
@@ -876,7 +927,16 @@ fn texAlbedo(face: i32, p: vec3f, base: vec3f, lod0: f32) -> vec3f {
   return min(textureSampleLevel(texArr, texS, uv, i32(a.x), lod).rgb * u.uTexB[g].x, vec3f(0.95));
 }
 
+// 面が光を返す割合（反射率）に、パネルの「壁・床・天井の明るさ」を掛ける（src/room/gl.ts と同じ）
 fn albedoLod(face: i32, p: vec3f, lod: f32) -> vec3f {
+  let d = select(face & 7, face, face < 8);
+  let k = select(select(u.uSurfGain.x, u.uSurfGain.z, d == 2), u.uSurfGain.y, d == 3);
+  return min(albedoLod0(face, p, lod) * k, vec3f(0.95));
+}
+fn albedoLod0(face: i32, p: vec3f, lod: f32) -> vec3f {
+  // #band
+  if (inBand(face, p)) { return vec3f(0.560, 0.600, 0.660); } // 窓枠（src/room/gl.ts と同じ）
+  // #end
   if (face == 3) { return texAlbedo(3, p, vec3f(${FLOOR_ALBEDO.toFixed(3)}), lod); }
   if (onScreen(face, p)) { return vec3f(${SCREEN_ALBEDO.toFixed(3)}) * vec3f(0.92, 0.96, 1.05); }
   return texAlbedo(face, p, vec3f(${WALL_ALBEDO.toFixed(3)}), lod);
@@ -980,6 +1040,22 @@ fn shimCell(x: vec2f, t: f32) -> f32 {
   }
   return sqrt(d2) - sqrt(d1);
 }
+// 同じ点のIとHは、ゆがめた座標と網目を共有。フラグメントごとに初期化される。
+var<private> gShimValid: bool = false;
+var<private> gShimQ: vec2f;
+var<private> gShimBase: vec3f;
+fn shimBase(q: vec2f) -> vec3f {
+  if (gShimValid && all(q == gShimQ)) { return gShimBase; }
+  let t = u.uShimShape.w;
+  var x = q / u.uShimShape.x;
+  if (u.uShimShape.z != 0.0) {
+    x += u.uShimShape.z * vec2f(orgNoise(x * 0.5, t), orgNoise(x * 0.5 + 7.3, 1.1 * t));
+  }
+  gShimQ = q;
+  gShimBase = vec3f(x, shimCell(x, t));
+  gShimValid = true;
+  return gShimBase;
+}
 fn curtAbove() -> bool { return u.uCurtSrc.x > 0.5; }
 // H の網目に沿った幕のぼかし・厚み・平均の明るさ（src/room/gl.ts と同じ）
 var<private> gCurtBlur: f32 = 0.0;
@@ -1010,9 +1086,7 @@ fn curtainMask(p: vec3f) -> f32 {
   let q = curtainPlane(p);
   if (curtAbove() && u.uCurtTop.w > 0.5) {
     let ts = u.uShimShape.w;
-    var x = q / u.uShimShape.x;
-    x += u.uShimShape.z * vec2f(orgNoise(x * 0.5, ts), orgNoise(x * 0.5 + 7.3, 1.1 * ts));
-    let e = shimCell(x, ts);
+    let e = shimBase(q).z;
     let sw = curtSheetW();
     let b = gCurtBlur;
     let wE = sw.x + 0.5 * sw.y;
@@ -1624,10 +1698,30 @@ fn shellPrimary(o0: vec3f, d: vec3f) -> Primary {
   return Primary(true, e.face, o + d * e.t, d);
 }
 // #end
-fn primaryHit(px: vec2f) -> Primary {
-  let ndc = px / u.uRes * 2.0 - 1.0;
+// 画素 px の視線の向き。kiosk の tri（uTri.x = 1）では、画面を横に 3 つに分け、左・真ん中・右の面を、
+// それぞれ左へ uTri.y・正面・右へ uTri.y 回したカメラで撮る（3 つの壁にそれぞれ向いたカメラ。どの面も同じ縦横比・画角）
+fn triYaw(i: f32) -> f32 { return (1.0 - i) * u.uTri.y; }
+fn yawRot(d: vec3f, a: f32) -> vec3f {
+  let c = cos(a);
+  let s = sin(a);
+  return vec3f(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}
+fn camDir(px: vec2f) -> vec3f {
+  var q = px;
+  var w = u.uRes.x;
+  var yaw = 0.0;
+  if (u.uTri.x > 0.5) {
+    w = u.uRes.x / 3.0;
+    let i = min(floor(px.x / w), 2.0);
+    q.x = px.x - i * w;
+    yaw = triYaw(i);
+  }
+  let ndc = vec2f(q.x / w, q.y / u.uRes.y) * 2.0 - 1.0;
   let v = u.uProjInv * vec4f(ndc, 1.0, 1.0);
-  let d = normalize((u.uCamWorld * vec4f(v.xyz / v.w, 0.0)).xyz);
+  return normalize(yawRot((u.uCamWorld * vec4f(v.xyz / v.w, 0.0)).xyz, yaw));
+}
+fn primaryHit(px: vec2f) -> Primary {
+  let d = camDir(px);
   var o = u.uCamPos;
   // #shell
   return shellPrimary(o, d);
@@ -1677,7 +1771,7 @@ fn ambientIrradiance(p: vec3f, n: vec3f) -> vec3f {
 }
 // 全体照明の光る面そのものの明るさ（目に見える天井パネル。見え方だけ）
 fn ambientPanel(face: i32, p: vec3f) -> vec3f {
-  if (face == 2 && p.x > u.uAmbRect.x && p.x < u.uAmbRect.y && p.z > u.uAmbRect.z && p.z < u.uAmbRect.w) { return u.uAmbL; }
+  if (u.uAmbPanelOn > 0.5 && face == 2 && p.x > u.uAmbRect.x && p.x < u.uAmbRect.y && p.z > u.uAmbRect.z && p.z < u.uAmbRect.w) { return u.uAmbL; }
   return vec3f(0.0);
 }
 fn spotIrradiance(p: vec3f, n: vec3f) -> vec3f {
@@ -1988,7 +2082,7 @@ ${FULLSCREEN_VS}
     let n = inwardNormal(h.face, h.p);
     sum += indirect(h.p + n * EPS, n);
   }
-  var col = sum / f32(spp);
+  var col = sum / f32(spp) * u.uLightGain.x; // 照り返しの明るさ
   if (isBad(col)) { col = vec3f(0.0); }
   let prev = textureLoad(prevTex, vec2i(pos.xy), 0).rgb;
   return vec4f(mix(prev, col, u.uBlend), 1.0);
@@ -2002,6 +2096,20 @@ ${textures}
 @group(0) @binding(1) var accumTex: texture_2d<f32>;
 
 // 重ねた結果を、WebGL と同じ向きの画素の位置（左下が原点）で読む
+// 点 p（dir なら向き p）が画面に映る位置（0〜1。z が 1 なら画面の中）。tri では、3 つのカメラのうち映る面を探す（camDir の逆）
+fn viewUV(p: vec3f, dir: bool) -> vec3f {
+  let rel = select(p - u.uCamPos, p, dir);
+  let n = select(1.0, 3.0, u.uTri.x > 0.5);
+  for (var i = 0.0; i < n; i += 1.0) {
+    let yaw = select(0.0, triYaw(i), u.uTri.x > 0.5);
+    let r = yawRot(rel, -yaw);
+    let c = u.uViewProj * select(vec4f(r + u.uCamPos, 1.0), vec4f(r, 0.0), dir);
+    if (c.w <= 0.0) { continue; }
+    let uv = c.xy / c.w * 0.5 + 0.5;
+    if (all(uv > vec2f(0.0)) && all(uv < vec2f(1.0))) { return vec3f((i + uv.x) / n, uv.y, 1.0); }
+  }
+  return vec3f(0.0);
+}
 fn accumAt(q: vec2f) -> vec3f {
   let last = vec2i(textureDimensions(accumTex)) - 1;
   let t = clamp(vec2i(i32(floor(q.x)), i32(floor(u.uRes.y - q.y))), vec2i(0), last);
@@ -2023,10 +2131,9 @@ fn accumAt(q: vec2f) -> vec3f {
 // 雲を半分の解像度で求めたときは、向き d の雲をその画像から読んで、この画素の雲にする（src/room/gl.ts と同じ。画面の外の向きは、その場で求める）
 fn cloudFromHalf(d: vec3f) {
   if (u.uCloudPerf.x < 0.5 || gCloudDone || u.uCloudOn < 0.5 || u.uCloudMode < 0.5 || d.y <= 0.0) { return; }
-  let c = u.uViewProj * vec4f(d, 0.0);
-  if (c.w <= 0.0) { return; }
-  let uv = c.xy / c.w * 0.5 + 0.5;
-  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return; }
+  let vu = viewUV(d, true);
+  if (vu.z < 0.5) { return; }
+  let uv = vu.xy;
   gCloudVal = textureSampleLevel(cloudTex, curtS, vec2f(uv.x, 1.0 - uv.y), 0.0); // 画像は上が原点
   gCloudDone = true;
 }
@@ -2332,6 +2439,7 @@ fn shimSat(c: vec3f) -> vec3f {
   return max(vec3f(l) + (c - vec3f(l)) * u.uShimColor.w, vec3f(0.0));
 }
 fn shimmer(p: vec3f, n: vec3f) -> vec3f {
+  if (u.uShimOn == 0.0) { return vec3f(1.0); }
   var q: vec2f;
   if (u.uCurtFuse > 0.5 && (u.uSunDir.y > 0.02 || curtAbove())) {
     q = curtainPlane(p);
@@ -2344,10 +2452,10 @@ fn shimmer(p: vec3f, n: vec3f) -> vec3f {
   }
   let t = u.uShimShape.w;
   let w = u.uShimShape.y;
-  var x = q / u.uShimShape.x;
-  x += u.uShimShape.z * vec2f(orgNoise(x * 0.5, t), orgNoise(x * 0.5 + 7.3, 1.1 * t));
+  let base = shimBase(q);
+  let x = base.xy;
+  let e = base.z;
   let dd = u.uShimLook.z * vec2f(0.6, 0.8);
-  let e = shimCell(x, t);
   let nc = u.uShimColor.x;
   var sum = vec3f(0.0);
   var wsum = 0.0;
@@ -2355,12 +2463,17 @@ fn shimmer(p: vec3f, n: vec3f) -> vec3f {
     if (f32(j) >= nc) { break; }
     let s = f32(j) / (nc - 1.0);
     let c = shimColorAt(s);
-    sum += c * shimLine(shimCell(x + (2.0 * s - 1.0) * dd, t), w);
+    var cell = e;
+    if (u.uShimLook.z != 0.0 && 2.0 * s - 1.0 != 0.0) { cell = shimCell(x + (2.0 * s - 1.0) * dd, t); }
+    sum += c * shimLine(cell, w);
     wsum += dot(c, vec3f(0.2126, 0.7152, 0.0722));
   }
   let l = shimSat(sum / max(wsum, 1e-3));
-  var film = shimSat(shimColorAt(abs(2.0 * fract(0.5 * orgNoise(x * 0.4 + 2.7, 0.6 * t) + 2.0 * e) - 1.0)));
-  film /= max(dot(film, vec3f(1.0 / 3.0)), 1e-3);
+  var film = vec3f(1.0);
+  if (u.uShimLook.w != 0.0) {
+    film = shimSat(shimColorAt(abs(2.0 * fract(0.5 * orgNoise(x * 0.4 + 2.7, 0.6 * t) + 2.0 * e) - 1.0)));
+    film /= max(dot(film, vec3f(1.0 / 3.0)), 1e-3);
+  }
   let m = (u.uShimLook.x * u.uShimBaseCol + u.uShimLook.y * l * u.uShimLineCol) * mix(vec3f(1.0), film, u.uShimLook.w * exp(-e / (4.0 * w)));
   return mix(vec3f(1.0), m, u.uShimOn);
 }
@@ -2370,6 +2483,31 @@ fn curtainLight(p: vec3f, n: vec3f) -> vec3f {
   let k = curtainLightBase(p, n);
   if (u.uCurtFuse > 0.5 && k.x + k.y + k.z > 0.0) { return k * shimmer(p, n); }
   return k;
+}
+
+// ---- I：日差しと交わる所を強める（u.uCross。真上の光のとき。src/room/gl.ts と同じ）----
+fn crossHash3(c: vec3f) -> vec3f { return fract(sin(vec3f(dot(c, vec3f(127.1, 311.7, 74.7)), dot(c, vec3f(269.5, 183.3, 246.1)), dot(c, vec3f(113.5, 271.9, 124.6)))) * 43758.5453); }
+fn crossHue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, vec3f(0.0), vec3f(1.0)); }
+fn crossSat(c: vec3f, k: f32) -> vec3f { let l = dot(c, vec3f(0.2126, 0.7152, 0.0722)); return max(vec3f(0.0), l + (c - l) * k); }
+fn crossTwinkle(h: vec3f) -> f32 { return pow(0.5 + 0.5 * sin(u.uCross.w * (1.5 + 2.5 * h.y) + 6.2832 * h.z), 16.0); }
+fn crossSparkColor(h: vec3f) -> vec3f { return mix(vec3f(1.0), crossHue(fract(h.y * 7.3 + h.x)), 0.5); }
+fn crossSurface(p: vec3f, sun: vec3f, cur: vec3f) -> vec3f {
+  var s = sun + cur;
+  if (u.uCross.x < 0.5) { return s; }
+  let ss = dot(sun, vec3f(1.0)) / max(dot(u.uSunE, vec3f(1.0)), 1e-4);
+  let cc = dot(cur, vec3f(1.0)) / max(dot(u.uCurtE, vec3f(1.0)), 1e-4);
+  let ov = clamp(2.0 * min(ss, cc), 0.0, 1.0);
+  if (ov <= 0.0) { return s; }
+  s = crossSat(s, 1.0 + 2.5 * u.uCross.y * ov);
+  let c = floor(p / 0.03);
+  let h = crossHash3(c);
+  if (h.x < 0.35 * u.uCross.z) {
+    let q = (c + 0.2 + 0.6 * crossHash3(c + 17.0)) * 0.03;
+    let r = clamp(1.5 * distance(u.uCamPos, p) * u.uPixAngle, 0.002, 0.012);
+    let b = (1.0 - smoothstep(0.0, r, distance(p, q))) * crossTwinkle(h) * ov;
+    s += (u.uSunE + u.uCurtE) * (6.0 * b) * crossSparkColor(h);
+  }
+  return s;
 }
 // I を真上の別の光にしたとき、水盤の底 b に届く光（水の吸収は呼ぶ側で掛ける）
 fn curtainBottom(b: vec3f) -> vec3f {
@@ -2396,12 +2534,19 @@ fn curtainAir(o: vec3f, d: vec3f, tmax0: f32, px: vec2f) -> vec3f {
   gCurtBlur = select(0.0, dt * length(d.xz) / u.uShimShape.x, above && u.uCurtTop.w > 0.5);
   var fadeLen = 0.0;
   if (top > u.uRoomMax.y + 0.01) { fadeLen = max(0.3 * (top - u.uRoomMin.y), 0.5); }
-  let j = fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715))));
+  // 点の並びは画素ごとにずらし、さらに毎フレームずらす（前のフレームと混ぜて平均すると、視線に沿ってなめらかになる。src/room/gl.ts と同じ）
+  let j = fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715))) + u.uCurtJit.z);
   var sum = 0.0;
   var col = vec3f(0.0);
+  // 日差しと交わる所（真上の光のとき。src/room/gl.ts と同じ）
+  let xOn = above && u.uCross.x > 0.5 && u.uSunDir.y > 0.0 && u.uSunE.x + u.uSunE.y + u.uSunE.z > 0.0;
+  var tot = 0.0;
+  var xs = 0.0;
+  var spark = vec3f(0.0);
   for (var i = 0; i < 32; i++) {
     if (i >= ns) { break; }
-    let x = o + d * (t0 + (f32(i) + j) * dt);
+    let ti = t0 + (f32(i) + j) * dt;
+    let x = o + d * ti;
     var m = curtainMask(x);
     if (!above) { m *= cloudOnly(x); }
     if (fadeLen > 0.0) { m *= smoothstep(top, top - fadeLen, x.y); }
@@ -2411,13 +2556,30 @@ fn curtainAir(o: vec3f, d: vec3f, tmax0: f32, px: vec2f) -> vec3f {
     }
     if (reach) {
       if (u.uCurtFuse > 0.5) { col += m * shimmer(x, vec3f(0.0, 1.0, 0.0)); } else { sum += m; }
+      tot += m;
+      if (xOn && seesOutside(x, u.uSunDir)) {
+        let sh = m * cloudOnly(x);
+        xs += sh;
+        let c = floor(x / 0.4);
+        let h = crossHash3(c);
+        if (h.x < 0.5 * u.uCross.z) {
+          let q = (c + 0.1 + 0.8 * crossHash3(c + 31.0)) * 0.4;
+          let tq = dot(q - o, d);
+          let r = max(0.01, tq * u.uPixAngle * u.uCurtDiv);
+          let dq = length(q - o - d * tq);
+          if (abs(tq - ti) < 0.5 * dt) { spark += sh * (1.0 - smoothstep(0.0, r, dq)) * crossTwinkle(h) * crossSparkColor(h); }
+        }
+      }
     }
   }
   gCurtBlur = 0.0;
   let g = u.uCurtLook.y;
   let c = dot(d, L);
   let phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));
-  return select(u.uSunE, u.uCurtE, above) * (0.1 * u.uCurtLook.x * 4.0 * PI * phase * dt) * (col + vec3f(sum));
+  let air = select(u.uSunE, u.uCurtE, above) * (0.1 * u.uCurtLook.x * 4.0 * PI * phase * dt) * (col + vec3f(sum));
+  if (!xOn || xs <= 0.0) { return air; }
+  let ov = clamp(2.0 * xs / max(tot, 1e-4), 0.0, 1.0);
+  return crossSat(air, 1.0 + 2.5 * u.uCross.y * ov) + (u.uSunE + u.uCurtE) * (0.6 * u.uCross.z) * spark;
 }
 // G：虹のしみ（src/room/gl.ts と同じ）
 fn blobLight(p: vec3f, n: vec3f) -> vec3f {
@@ -2511,7 +2673,7 @@ fn sunLight(p: vec3f, n: vec3f) -> vec3f {
   if (u.uOrgOn > 0.5) { sun = organicSun(p, n); } else { sun = sunDirect(p, n); }
   if (u.uGlassMask > 0.5 && sun.x + sun.y + sun.z > 0.0) { sun *= glassSunFactor(p, u.uSunDir, true); }
   if (u.uShimOn > 0.0 && sun.x + sun.y + sun.z > 0.0) { sun *= shimmer(p, n); }
-  return sun + prismLight(p, n);
+  return (sun + prismLight(p, n)) * u.uSurfGain.w; // 日だまりの明るさ
 }
 
 // 照り返しの成分を、同じ面の近くの画素どうしでならす
@@ -2525,7 +2687,12 @@ fn smoothedIndirect(px: vec2f, face: i32, pc: vec3f) -> vec3f {
   for (var j = -3; j <= 3; j++) {
     for (var i = -3; i <= 3; i++) {
       if (abs(i) > rad || abs(j) > rad) { continue; }
-      let q = px + vec2f(f32(i), f32(j)) * u.uStride;
+      if (i == 0 && j == 0) { sum += center; wsum += 1.0; continue; }
+      // 読む位置を画素ごと・点ごとにばらばらに少しずらす（src/room/gl.ts と同じ）
+      let ij = vec2f(f32(i), f32(j));
+      var jt = fract(sin(vec2f(dot(px + ij * 7.13, vec2f(12.9898, 78.233)), dot(px - ij.yx * 3.71, vec2f(39.346, 11.135)))) * 43758.5453) - 0.5;
+      if (i == 0 && j == 0) { jt = vec2f(0.0); }
+      let q = px + (ij + 0.9 * jt) * u.uStride;
       if (q.x < 0.0 || q.y < 0.0 || q.x > u.uRes.x || q.y > u.uRes.y) { continue; }
       let h = primaryHit(q);
       if (!h.ok || h.face != face || inWindow(h.face, h.p) || onScreen(h.face, h.p) != screenC) { continue; }
@@ -2544,12 +2711,9 @@ fn surfaceRadiance(f: i32, q: vec3f, fallback: vec3f) -> vec3f {
   let n = inwardNormal(f, q);
   let a = albedo(f, q);
   var ind = fallback;
-  let c = u.uViewProj * vec4f(q, 1.0);
-  if (c.w > 0.0) {
-    let uv = c.xy / c.w * 0.5 + 0.5;
-    if (all(uv > vec2f(0.0)) && all(uv < vec2f(1.0))) { ind = accumAt(uv * u.uRes); }
-  }
-  return a * ind + a / PI * (sunLight(q + n * EPS, n) + curtainLight(q + n * EPS, n) + u.uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
+  let vu = viewUV(q, false);
+  if (vu.z > 0.5) { ind = accumAt(vu.xy * u.uRes); }
+  return a * ind + a / PI * (crossSurface(q, sunLight(q + n * EPS, n), curtainLight(q + n * EPS, n)) + u.uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
 }
 
 // 水盤の底に届く日差し。C（プリズムの板）のときは、板で曲がった日差し（水面の揺らぎは省く）
@@ -2645,7 +2809,11 @@ fn poolRadiance(p: vec3f, d: vec3f, ind: vec3f) -> vec3f {
   var lb = texAlbedo(3, b, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + curtainBottom(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
   // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
   let pw = poolPitWall(p, rd);
-  if (pw.w < tb) {
+  if (pw.w <= 0.0) {
+    // くぼみの外（床の板の上の水面）：上向きの床として、ふつうの床と同じ日差しを受ける（src/room/gl.ts と同じ）
+    let top = vec3f(p.x, EPS, p.z);
+    lb = min(texAlbedo(3, top, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) * u.uSurfGain.y, vec3f(0.95)) / PI * (sunLight(top, vec3f(0.0, 1.0, 0.0)) * (1.0 - fresnelWater(max(u.uSunDir.y, 0.0))) + PI * ind + spotBottom(top));
+  } else if (pw.w < tb) {
     let w = p + rd * pw.w;
     lb = texAlbedo(3, w, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((pitWallSun(w, pw.xyz) + PI * ind * exp(-WATER_ABS * -w.y)) + spotBottom(w)) * exp(-WATER_ABS * pw.w);
   }
@@ -2670,7 +2838,7 @@ fn poolRadiance(p: vec3f, d: vec3f, ind: vec3f) -> vec3f {
   }
   else { lr = surfaceRadiance(e.face, q, ind); }
   lr += spotLamp(o, rr, e.t); // 水面に映るライトのきらめき
-  return (1.0 - F) * lb + F * lr;
+  return (1.0 - F) * lb * u.uLightGain.z + F * lr * u.uLightGain.y; // 水を通して見える底・水面の映り込みの明るさ
 }
 
 // ガラスの壁（src/room/gl.ts と同じ）
@@ -2686,8 +2854,7 @@ fn toSrgb(c: vec3f) -> vec3f {
 
 ${FULLSCREEN_VS}
 // 画素の中の 1 点（q）の明るさ：窓の外・反射率・直射日光・光の揺らぎ
-fn subSample(q: vec2f, ind: vec3f) -> vec3f {
-  let h = primaryHit(q);
+fn subSample(q: vec2f, ind: vec3f, h: Primary) -> vec3f {
   if (!h.ok) { return OUTSIDE; }
   let lamp = spotLamp(u.uCamPos, h.dir, distance(u.uCamPos, h.p)); // ライトの器具そのもの
   if (lamp.x + lamp.y + lamp.z > 0.0) { return lamp; }
@@ -2707,7 +2874,7 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
     viaGlass = true;
     let gf = dirOf(f); // ガラスの設定は向きの番号ごと（曲面の部屋の開口も）
     let gw = glassWaves(gf, glassUV(gf, p));
-    let slope = gw.g.x * glassTu(gf) + gw.g.y * glassTv(gf);
+    let slope = gw.g.x * glassTu(gf, p) + gw.g.y * glassTv(gf, p);
     let gn = normalize(inwardNormal(f, p) - slope);
     let c = clamp(dot(-d, gn), 0.0, 1.0);
     w = glassFresnel(c);
@@ -2727,9 +2894,8 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
     p = o2 + d * e2.t;
     col += w * spotLamp(o2, d, e2.t);
     if (inWindow(f, p)) { return col + w * (outsideRadiance(p, d) + nightLights(p, d) + u.uSunE * (sunLobe(d) * cloudTrans(p))); }
-    let cc = u.uViewProj * vec4f(p, 1.0);
-    let uv = cc.xy / max(cc.w, 1e-6) * 0.5 + 0.5;
-    if (cc.w > 0.0 && all(uv > vec2f(0.0)) && all(uv < vec2f(1.0))) { ind2 = accumAt(uv * u.uRes); }
+    let vu = viewUV(p, false);
+    if (vu.z > 0.5) { ind2 = accumAt(vu.xy * u.uRes); }
   }
   if (inWindow(f, p)) {
     gCloudHQ = !viaGlass; // 窓越しに直接見える空だけ、選んだ雲の描き方（ガラスに映った空は軽い計算）
@@ -2741,7 +2907,7 @@ fn subSample(q: vec2f, ind: vec3f) -> vec3f {
   if (u.uPoolOn > 0.5 && f == 3) { return col + w * poolRadiance(p, d, ind2); }
   let n = inwardNormal(f, p);
   let a = albedo(f, p);
-  return col + w * (a * ind2 + a / PI * (sunLight(p + n * EPS, n) + curtainLight(p + n * EPS, n) + u.uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
+  return col + w * (a * ind2 + a / PI * (crossSurface(p, sunLight(p + n * EPS, n), curtainLight(p + n * EPS, n)) + u.uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
 }
 
 // ---- 構造を見る（デバッグ。src/room/gl.ts の debugView と同じ）----
@@ -2777,7 +2943,7 @@ fn debugView(q: vec2f) -> vec3f {
   if (glass) {
     let gf = dirOf(f);
     let gw = glassWaves(gf, glassUV(gf, p));
-    slope = gw.g.x * glassTu(gf) + gw.g.y * glassTv(gf);
+    slope = gw.g.x * glassTu(gf, p) + gw.g.y * glassTv(gf, p);
     gn = normalize(gn - slope);
   }
   if (u.uDebugView < 1.5) {
@@ -2798,12 +2964,14 @@ fn debugView(q: vec2f) -> vec3f {
   if (u.uDebugView > 0.5) { return vec4f(debugView(px), 1.0); }
   gJit = fract(sin(dot(px, vec2f(41.37, 289.13))) * 24634.6345);
   let hc = primaryHit(px);
+  let ext = gExterior;
   // スクリーンの映像を読むぼかしの段は、隣の画素との差から決める（WGSL では分岐の中で求められないので、先に求めておく）
   let st = screenUV(hc.p);
   gScreenDx = dpdx(st);
   gScreenDy = dpdy(st);
   var ind = vec3f(0.0);
   if (hc.ok && !inWindow(hc.face, hc.p)) { ind = smoothedIndirect(px, hc.face, hc.p); }
+  gExterior = ext; // 近くの画素を読んだ後も、この画素の値にする
 
   // 画素の中の 4 点で求める（縁のギザギザを抑える）。計算が壊れた点（NaN・無限大）は捨て、残りの点で埋める
   // （Windows の GPU では、うねりのあるガラスの所で、まれに壊れた値が出て黒い点や線になった）
@@ -2813,7 +2981,9 @@ fn debugView(q: vec2f) -> vec3f {
   for (var k = 0; k < 4; k++) {
     if (k >= ns) { break; }
     let o = select(vec2f(select(-0.25, 0.25, k == 1 || k == 3), select(-0.25, 0.25, k >= 2)), vec2f(0.0), ns == 1);
-    let c = subSample(px + o, ind);
+    var h = hc;
+    if (ns != 1) { h = primaryHit(px + o); }
+    let c = subSample(px + o, ind, h);
     if (!isBad(c)) { col += c; good += 1.0; }
   }
   col *= 4.0 / max(good, 1.0);
@@ -2830,11 +3000,13 @@ fn debugView(q: vec2f) -> vec3f {
 // 画面に出す段階の関数をそのまま使い、fs だけを差し替える（魚・植物の画像など group(1) は使わない）
 const curtainShader = displayShader.slice(0, displayShader.indexOf('@fragment fn fs(')) + /* wgsl */ `
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  // 小さい画像の画素の真ん中に当たる、画面の画素の位置（WebGL と同じく左下が原点）
-  let px = vec2f(pos.x, ceil(u.uRes.y / u.uCurtDiv) - pos.y) * u.uCurtDiv;
+  // 小さい画像の画素の中で、毎フレーム少しずつずらした位置に当たる、画面の画素の位置（WebGL と同じく左下が原点）
+  let fc = vec2f(pos.x, ceil(u.uRes.y / u.uCurtDiv) - pos.y);
+  let px = (fc + u.uCurtJit.xy) * u.uCurtDiv;
   gView = true;
   let h = primaryHit(px);
-  return vec4f(curtainAir(u.uCamPos, h.dir, select(1e3, distance(u.uCamPos, h.p), h.ok), pos.xy), 1.0);
+  // 前のフレームの筋と混ぜる（描き先の混ぜ方で、新しい値を 1 − 残す割合 の重みで重ねる）
+  return vec4f(curtainAir(u.uCamPos, h.dir, select(1e3, distance(u.uCamPos, h.p), h.ok), fc), 1.0 - u.uCurtJit.w);
 }
 `;
 
@@ -2845,10 +3017,7 @@ const cloudShader = displayShader.slice(0, displayShader.indexOf('@fragment fn f
   let px = vec2f(pos.x, ceil(u.uRes.y / u.uCloudDiv) - pos.y) * u.uCloudDiv;
   gView = true;
   gJit = fract(sin(dot(px, vec2f(41.37, 289.13))) * 24634.6345);
-  let ndc = px / u.uRes * 2.0 - 1.0;
-  let v = u.uProjInv * vec4f(ndc, 1.0, 1.0);
-  let d = normalize((u.uCamWorld * vec4f(v.xyz / v.w, 0.0)).xyz);
-  return cloudChosen(u.uCamPos, d);
+  return cloudChosen(u.uCamPos, camDir(px));
 }
 `;
 
@@ -3004,6 +3173,8 @@ const CAUSTIC_PASS_BYTES = 64;
 const CAUSTIC_PASS_STRIDE = 256; // 動的なずらし（dynamic offset）の単位
 const MAX_CAUSTIC_PASSES = 16;
 
+interface SpecPipes { trace: GPURenderPipeline; display: GPURenderPipeline; curtain: GPURenderPipeline; cloud: GPURenderPipeline }
+
 export class GpuRoomRenderer implements RoomRenderer {
   readonly canvas = document.createElement('canvas');
   private readonly gpu: Gpu;
@@ -3020,11 +3191,24 @@ export class GpuRoomRenderer implements RoomRenderer {
   /** I：光のカーテンの筋を、画面の縦横 1/CURTAIN_DIV の画像で求める段 */
   private readonly curtainPipeline: GPURenderPipeline;
   private curtainT: GPUTexture | null = null;
-  /** 窓越しに見える雲（画面の縦横 1/CLOUD_DIV。perf.cloudHalf のときだけ求める） */
+  /** 光のカーテンの筋の画像に、前のフレームの筋が入っていないとき（作り直した直後・求めていなかった後） */
+  private curtainFresh = true;
+  /** 窓越しに見える雲（画面の縦横 1/uCloudDiv。perf.cloudHalf のときだけ求める） */
   private readonly cloudPipeline: GPURenderPipeline;
   private cloudT: GPUTexture | null = null;
+  private cloudDivNow = 0;
   /** 画面に出す段階で、雲の画像も読めるか（1 つの段階で読める画像が 17 枚以上の GPU だけ） */
   private readonly cloudHalfOk: boolean;
+  /**
+   * 段階 1・2・筋・雲の、切り替えの値（SPEC_FLAGS）を今の値の数にした版（specializeFlags）。使わない分岐のコードが消えるので軽い。
+   * 切り替えが変わったら裏で作り直し、できるまでは上の値を読む版で描く（どちらも同じ絵）
+   */
+  private spec: { key: string; pipes: SpecPipes | null } = { key: '', pipes: null };
+  private specFlags: Record<string, number> = {};
+  /** 作り直した回数と、最後に変わった切り替え（T の処理時間の表示に出す。何度も作り直していないかを確かめる） */
+  private specBuilds = 0;
+  private specChange = '';
+  private readonly buildSpec: (flags: Record<string, number>) => Promise<SpecPipes>;
   private readonly causticPipeline: GPURenderPipeline;
   private readonly causticBinds: [GPUBindGroup, GPUBindGroup];
   private readonly causticTex = new Map<number, GPUTexture>();
@@ -3061,6 +3245,26 @@ export class GpuRoomRenderer implements RoomRenderer {
   private readonly objData = new Float32Array((OBJ_STRIDE / 4) * MAX_DRAW_OBJECTS);
   /** モデルの形と色の画像（モデルの id ごと） */
   private readonly modelGeo = new Map<string, { pos: GPUBuffer; nrm: GPUBuffer; uv: GPUBuffer; index: GPUBuffer; count: number; tex: GPUTexture; bind: GPUBindGroup }[]>();
+
+  private readonly emptyCaustics = new EmptyTargetCache();
+  private timer: GpuTimestamps | null = null;
+  private profiling = false;
+  private activePasses = new Set<string>();
+  setProfiling(on: boolean): void {
+    if (on === this.profiling) return;
+    this.profiling = on;
+    if (on && !this.timer && this.gpu.timestamps) this.timer = new GpuTimestamps(this.gpu.device, Object.keys(ROOM_PASSES));
+    this.timer?.reset();
+  }
+  private timing(label: string): GPURenderPassTimestampWrites | undefined {
+    this.activePasses.add(label);
+    return this.profiling ? this.timer?.writes(label) : undefined;
+  }
+  perf(): RoomPerfReport {
+    return { supported: this.gpu.timestamps, approximate: /apple/i.test(this.gpu.vendor),
+      rows: Object.entries(ROOM_PASSES).map(([id, label]) => ({ label, active: this.activePasses.has(id), stats: this.timer?.stats(id) ?? null })),
+      shader: { specialized: !!this.spec.pipes, builds: this.specBuilds, lastChange: this.specChange } };
+  }
 
   constructor(gpu: Gpu, core: RoomCore) {
     this.gpu = gpu;
@@ -3118,7 +3322,8 @@ export class GpuRoomRenderer implements RoomRenderer {
     // 水盤の魚：画面に出す段階で読む画像（光と道のり・色・影）と、魚を描くときの模様
     this.fishSampleLayout = device.createBindGroupLayout({
       label: 'room-fish-sample',
-      entries: [tex(0, 'unfilterable-float'), tex(1, 'unfilterable-float'), tex(2), tex(3), { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } }, ...(this.cloudHalfOk ? [tex(5)] : [])],
+      entries: [tex(0, 'unfilterable-float'), tex(1, 'unfilterable-float'), tex(2), tex(3), { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        ...(this.cloudHalfOk ? [tex(5)] : [])],
     });
     this.fishDrawLayout = device.createBindGroupLayout({
       label: 'room-fish-draw',
@@ -3131,20 +3336,39 @@ export class GpuRoomRenderer implements RoomRenderer {
     this.fishShadow = device.createTexture({ size: [FISH_SHADOW_SIZE, FISH_SHADOW_SIZE], format: 'r8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-fish-shadow' });
     // 雲を半分の解像度で求める画像を読めるときは「// #cloudhalf」、読めないときは「// #nocloudhalf」の行だけ残す
     const half = (code: string): string => code.replace(/^[ \t]*\/\/ #(cloudhalf|nocloudhalf)\n([\s\S]*?)^[ \t]*\/\/ #end\n/gm, (_m, kind: string, body: string) => ((kind === 'cloudhalf') === this.cloudHalfOk ? body : ''));
-    const fullscreen = (code: string, format: GPUTextureFormat, label: string, extra: GPUBindGroupLayout[] = []): GPURenderPipeline => {
-      const module = device.createShaderModule({ code: shapeVariant(half(head + code), core.shapes, core.shell, core.cloudMethod), label });
-      return device.createRenderPipeline({
+    const describe = (code: string, format: GPUTextureFormat, label: string, extra: GPUBindGroupLayout[] = [], blend?: GPUBlendState, flags?: Record<string, number>): GPURenderPipelineDescriptor => {
+      const src = shapeVariant(half(head + code), core.shapes, core.shell, core.cloudMethod, core.band);
+      const module = device.createShaderModule({ code: flags ? specializeFlags(src, flags) : src, label });
+      return {
         label,
         layout: device.createPipelineLayout({ bindGroupLayouts: [this.mainLayout, ...extra] }),
         vertex: { module, entryPoint: 'vs' },
-        fragment: { module, entryPoint: 'fs', targets: [{ format }] },
-      });
+        fragment: { module, entryPoint: 'fs', targets: [{ format, ...(blend ? { blend } : {}) }] },
+      };
     };
-    this.tracePipeline = fullscreen(traceShader, ACCUM, 'room-trace');
-    this.displayPipeline = fullscreen(displayShader, gpu.format, 'room-display', [this.fishSampleLayout]);
-    this.curtainPipeline = fullscreen(curtainShader, CURTAIN, 'room-curtain');
-    this.cloudPipeline = fullscreen(cloudShader, CURTAIN, 'room-cloud');
-    const fmodule = device.createShaderModule({ code: shapeVariant(head + fishShader, core.shapes, core.shell, core.cloudMethod), label: 'room-fish' });
+    // 筋は前のフレームの筋と混ぜる（新しい値 × a ＋ 前の値 ×（1 − a））
+    const curtainBlend: GPUBlendState = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'zero', operation: 'add' },
+    };
+    const stages = (flags?: Record<string, number>): Record<keyof SpecPipes, GPURenderPipelineDescriptor> => ({
+      trace: describe(traceShader, ACCUM, 'room-trace', [], undefined, flags),
+      display: describe(displayShader, gpu.format, 'room-display', [this.fishSampleLayout], undefined, flags),
+      curtain: describe(curtainShader, CURTAIN, 'room-curtain', [], curtainBlend, flags),
+      cloud: describe(cloudShader, CURTAIN, 'room-cloud', [], undefined, flags),
+    });
+    const generic = stages();
+    this.tracePipeline = device.createRenderPipeline(generic.trace);
+    this.displayPipeline = device.createRenderPipeline(generic.display);
+    this.curtainPipeline = device.createRenderPipeline(generic.curtain);
+    this.cloudPipeline = device.createRenderPipeline(generic.cloud);
+    // 裏で作る（作っている間も、値を読む版で描き続ける）
+    this.buildSpec = async (flags) => {
+      const d = stages(flags);
+      const [trace, display, curtain, cloud] = await Promise.all([d.trace, d.display, d.curtain, d.cloud].map((x) => device.createRenderPipelineAsync(x)));
+      return { trace: trace!, display: display!, curtain: curtain!, cloud: cloud! };
+    };
+    const fmodule = device.createShaderModule({ code: shapeVariant(head + fishShader, core.shapes, core.shell, core.cloudMethod, core.band), label: 'room-fish' });
     const fishBuffers: GPUVertexBufferLayout[] = [
       { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
       { arrayStride: 12, attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }] },
@@ -3174,7 +3398,7 @@ export class GpuRoomRenderer implements RoomRenderer {
     const causticLayout1 = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: CAUSTIC_PASS_BYTES } }],
     });
-    const cmodule = device.createShaderModule({ code: shapeVariant(head + causticShader, core.shapes, core.shell, core.cloudMethod), label: 'room-caustic' });
+    const cmodule = device.createShaderModule({ code: shapeVariant(head + causticShader, core.shapes, core.shell, core.cloudMethod, core.band), label: 'room-caustic' });
     const add: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one', operation: 'add' };
     this.causticPipeline = device.createRenderPipeline({
       label: 'room-caustic',
@@ -3227,9 +3451,19 @@ export class GpuRoomRenderer implements RoomRenderer {
       size: [Math.max(1, Math.ceil(w / CURTAIN_DIV)), Math.max(1, Math.ceil(h / CURTAIN_DIV))], format: CURTAIN,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-curtain',
     });
+    this.curtainFresh = true;
+    this.makeCloudTarget(w, h);
+    this.rebind();
+  }
+
+  // 窓越しの雲を求める小さい画像と、それを含む画像の束を作る（画面の大きさか、雲の解像度を変えたとき）
+  private makeCloudTarget(w: number, h: number): void {
+    const device = this.gpu.device;
+    if (!this.fishT || !this.curtainT) return;
     this.cloudT?.destroy();
+    this.cloudDivNow = this.uniforms.uCloudDiv!.value as number;
     this.cloudT = device.createTexture({
-      size: [Math.max(1, Math.ceil(w / CLOUD_DIV)), Math.max(1, Math.ceil(h / CLOUD_DIV))], format: CURTAIN,
+      size: [Math.max(1, Math.ceil(w / this.cloudDivNow)), Math.max(1, Math.ceil(h / this.cloudDivNow))], format: CURTAIN,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: 'room-cloud',
     });
     this.fishSampleBind = device.createBindGroup({
@@ -3243,7 +3477,6 @@ export class GpuRoomRenderer implements RoomRenderer {
         ...(this.cloudHalfOk ? [{ binding: 5, resource: this.cloudT.createView() }] : []),
       ],
     });
-    this.rebind();
   }
 
   // 段階 1・2 の結び付け（重ね合わせの画像・面に貼る画像の束を作り直したとき）
@@ -3275,7 +3508,11 @@ export class GpuRoomRenderer implements RoomRenderer {
 
   render(frame: RoomFrame): void {
     if (!this.accum) return;
+    this.activePasses.clear();
+    if (this.profiling) this.timer?.begin();
     const device = this.gpu.device;
+    // 窓越しの雲の解像度を変えたら、雲の小さい画像を作り直す（前のフレームの描き込みが済む前に消さないよう、描き始める前に）
+    if (this.uniforms.uCloudDiv!.value !== this.cloudDivNow) this.makeCloudTarget(this.canvas.width, this.canvas.height);
     if (this.core.textures.key !== this.texKey) {
       this.texArr.destroy();
       this.texArr = this.makeTextures();
@@ -3287,8 +3524,13 @@ export class GpuRoomRenderer implements RoomRenderer {
       this.core.skyReady = true;
       this.rebind();
     }
+    // 光のカーテンの筋：作り直した直後・前のフレームで求めていなかったときは、前の筋がないので混ぜない（値を書き込む前に決める）
+    const curtainOn = (this.uniforms.uCurtOn!.value as number) > 0.5 && (this.uniforms.uCurtLook!.value as THREE.Vector4).x > 0 && !!this.curtainT;
+    if (curtainOn && this.curtainFresh) (this.uniforms.uCurtJit!.value as THREE.Vector4).w = 0;
+    this.curtainFresh = !curtainOn;
     writeLayout(this.layout, this.uniforms, this.data);
     device.queue.writeBuffer(this.buffer, 0, this.data);
+    const pipes = this.specialized();
     const encoder = device.createCommandEncoder();
 
     if (frame.screen) this.renderScreenImage(frame.screen, encoder);
@@ -3299,15 +3541,15 @@ export class GpuRoomRenderer implements RoomRenderer {
         this.ocean.upload(oc.spectrum);
         this.oceanVersion = oc.version;
       }
-      this.ocean.run(encoder, this.core.oceanTime);
+      this.ocean.run(encoder, this.core.oceanTime, this.timing('ocean'));
     }
     this.renderCaustics(frame.caustics, encoder);
 
     // 段階 1：空の光と照り返し（1 フレームおきにするときは、間のフレームは前の結果をそのまま使う）
     if (frame.trace) {
       const next = 1 - this.current;
-      const trace = encoder.beginRenderPass({ colorAttachments: [{ view: this.accum[next]!.createView(), loadOp: 'clear', storeOp: 'store' }] });
-      trace.setPipeline(this.tracePipeline);
+      const trace = encoder.beginRenderPass({ timestampWrites: this.timing('trace'), colorAttachments: [{ view: this.accum[next]!.createView(), loadOp: 'clear', storeOp: 'store' }] });
+      trace.setPipeline(pipes.trace);
       trace.setBindGroup(0, this.traceBinds[this.current]!);
       trace.draw(3);
       trace.end();
@@ -3318,31 +3560,49 @@ export class GpuRoomRenderer implements RoomRenderer {
 
     // 光のカーテンの筋を、小さい画像で求める（出すときだけ）
     if ((this.uniforms.uCurtOn!.value as number) > 0.5 && (this.uniforms.uCurtLook!.value as THREE.Vector4).x > 0 && this.curtainT) {
-      const cp = encoder.beginRenderPass({ colorAttachments: [{ view: this.curtainT.createView(), loadOp: 'clear', storeOp: 'store' }] });
-      cp.setPipeline(this.curtainPipeline);
+      // 前のフレームの筋の上に混ぜて描くので、消さずに読み込む
+      const cp = encoder.beginRenderPass({ timestampWrites: this.timing('curtain'), colorAttachments: [{ view: this.curtainT.createView(), loadOp: 'load', storeOp: 'store' }] });
+      cp.setPipeline(pipes.curtain);
       cp.setBindGroup(0, this.displayBinds[this.current]!);
       cp.draw(3);
       cp.end();
     }
 
-    // 窓越しに見える雲を、小さい画像で求める（半分の解像度にするときだけ）
+    // 窓越しに見える雲を、小さい画像で求める（小さい解像度にするときだけ）
     if ((this.uniforms.uCloudPerf!.value as THREE.Vector3).x > 0.5 && (this.uniforms.uCloudOn!.value as number) > 0 && (this.uniforms.uCloudMode!.value as number) > 0.5 && this.cloudHalfOk && this.cloudT) {
-      const cl = encoder.beginRenderPass({ colorAttachments: [{ view: this.cloudT.createView(), loadOp: 'clear', storeOp: 'store' }] });
-      cl.setPipeline(this.cloudPipeline);
+      const cl = encoder.beginRenderPass({ timestampWrites: this.timing('clouds'), colorAttachments: [{ view: this.cloudT.createView(), loadOp: 'clear', storeOp: 'store' }] });
+      cl.setPipeline(pipes.cloud);
       cl.setBindGroup(0, this.displayBinds[this.current]!);
       cl.draw(3);
       cl.end();
     }
 
     // 段階 2：画面に出す
-    const display = encoder.beginRenderPass({ colorAttachments: [{ view: this.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
-    display.setPipeline(this.displayPipeline);
+    const display = encoder.beginRenderPass({ timestampWrites: this.timing('display'), colorAttachments: [{ view: this.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
+    display.setPipeline(pipes.display);
     display.setBindGroup(0, this.displayBinds[this.current]!);
     display.setBindGroup(1, this.fishSampleBind!);
     display.draw(3);
     display.end();
 
+    if (this.profiling) this.timer?.finish(encoder);
     device.queue.submit([encoder.finish()]);
+    if (this.profiling) this.timer?.collect();
+  }
+
+  // 切り替えの値が今と同じ、値を数にした版があればそれを、なければ（作っている間・作れなかったとき）値を読む版を使う
+  private specialized(): SpecPipes {
+    const flags = specFlagValues(this.uniforms);
+    const key = JSON.stringify(flags);
+    if (key !== this.spec.key) {
+      const next = { key, pipes: null as SpecPipes | null };
+      this.spec = next;
+      this.specChange = this.specBuilds === 0 ? '開いたとき' : Object.keys({ ...this.specFlags, ...flags }).filter((k) => this.specFlags[k] !== flags[k]).map((k) => `${k} ${this.specFlags[k] ?? '—'}→${flags[k] ?? '—'}`).join('、');
+      this.specFlags = flags;
+      this.specBuilds++;
+      this.buildSpec(flags).then((p) => { next.pipes = p; }, (err: unknown) => console.warn('room: 切り替えを数にしたシェーダーを作れなかった（値を読む版で描く）', err));
+    }
+    return this.spec.pipes ?? { trace: this.tracePipeline, display: this.displayPipeline, curtain: this.curtainPipeline, cloud: this.cloudPipeline };
   }
 
   // 段階 0：水面の光の揺らぎ。面ごとの画像を毎フレーム消してから、その面に届く網目を足し込む
@@ -3354,7 +3614,8 @@ export class GpuRoomRenderer implements RoomRenderer {
     });
     if (list.length) this.gpu.device.queue.writeBuffer(this.passBuffer, 0, this.passData, 0, (list.length * CAUSTIC_PASS_STRIDE) / 4);
     for (const [face, tex] of this.causticTex) {
-      const pass = encoder.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
+      if (!this.emptyCaustics.needsRender(face, list.some((p) => p.target === face))) continue;
+      const pass = encoder.beginRenderPass({ timestampWrites: this.timing(`caustic-${face}`), colorAttachments: [{ view: tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
       pass.setPipeline(this.causticPipeline);
       pass.setBindGroup(0, this.causticBinds[0]);
       list.forEach((p, i) => {
@@ -3399,13 +3660,14 @@ export class GpuRoomRenderer implements RoomRenderer {
       pass.end();
     };
     draw(encoder.beginRenderPass({
+      timestampWrites: this.timing('objects'),
       colorAttachments: [
         { view: this.fishT.light.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
         { view: this.fishT.alb.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
       ],
       depthStencilAttachment: { view: this.fishT.depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
     }), this.fishPipeline);
-    const shadow = encoder.beginRenderPass({ colorAttachments: [{ view: this.fishShadow.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
+    const shadow = encoder.beginRenderPass({ timestampWrites: this.timing('shadow'), colorAttachments: [{ view: this.fishShadow.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
     if ((this.uniforms.uSunDir!.value as THREE.Vector3).y > 0) draw(shadow, this.fishShadowPipeline);
     else shadow.end();
   }
@@ -3476,11 +3738,12 @@ export class GpuRoomRenderer implements RoomRenderer {
       this.screenScene = { id: img.def.id, inst, pipeline };
     }
     this.screenScene.inst.update(img.input, img.params);
-    this.screenScene.pipeline.encode(encoder, this.screenTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }), SCREEN_IMAGE);
+    this.screenScene.pipeline.encode(encoder, this.screenTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }), SCREEN_IMAGE, this.timing('screen'));
     this.mips.generate(this.screenTex, encoder);
   }
 
   dispose(): void {
+    this.timer?.dispose();
     this.accum?.forEach((t) => t.destroy());
     this.curtainT?.destroy();
     this.cloudT?.destroy();

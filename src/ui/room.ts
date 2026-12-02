@@ -1,12 +1,13 @@
 // room モードの UI：時刻操作・窓の位置と大きさの切り替えパネルと、太陽・lit の状態表示
 import type { MoonPosition } from '../moon.ts';
 import GUI from 'lil-gui';
+import { mountKiosk } from './kiosk.ts';
 import { wrapText } from './gui-text.ts';
 import type { Clock } from '../clock.ts';
 import { mountCalibMode } from './calib-mode.ts';
 import { WINDOW_SIDES, WINDOW_SIDE_LABEL, type WindowSide } from '../config.ts';
 import { PALETTE_KELVIN_ALTS, PALETTE_SKY_ALTS, type PaletteTable, defaultPalette, kelvinAt, setPalette } from '../palette.ts';
-import { EXHIBIT_SIZE, type GuideOptions, LIGHT_KINDS, type LightKind, MAX_BLOBS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_PRISMS, type MoonSettings, type OrganicLook, PRISM_MOTIONS, PRISM_PATTERNS, type Openings, WINDOW_TOPS, type WindowTop, ROUND_OPENS, GLASS_FACES, GLASS_KINDS, GLASS_SURFACES, type GlassFace, TEX_SURFACES, type TexSurface, type SurfaceTexture, MAX_TEX_PARTS, CLOUD_METHODS, type CloudMethod, type GlassKind, type GlassSpec, type GlassSurface, LIGHTHOUSE_DEFAULTS, LIGHTHOUSE_MODES, STAR_DEFAULTS, starWeight, SKY_LOOKS, type SkyLook, SEA_HORIZONS, type SeaHorizon, POOL_SEAS, type PoolSea, PERF_DEFAULTS, type PerfSettings, type LighthouseMode, lighthouseWeight, MOON_MODES, MOON_PHASE_PREVIEWS, SEA_WAVES, type SeaWaves, SHIMMER_ANCHORS, SHIMMER_COLOR_MODES, CURTAIN_FUSES, CURTAIN_SOURCES, CURTAIN_SHAPES, DEBUG_VIEWS, type DebugView, type PrismMotion, type PrismPattern, type PrismSettings, SPOT_MODES, TRAIL_COLOR_MODES, type TrailSettings, type RoomGeometry, type RoomOutput, type RoomRenderSettings, type RoomResolution, type SpotLight, type SpotMode, type SpotSettings, type ViewCalibration, type WindowGeometry, type RoomView, defaultCalibration } from '../room/scene.ts';
+import { EXHIBIT_SIZE, type GuideOptions, LIGHT_KINDS, type LightKind, MAX_BLOBS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_PRISMS, type MoonSettings, type OrganicLook, PRISM_MOTIONS, PRISM_PATTERNS, type Openings, WINDOW_TOPS, type WindowTop, ROUND_OPENS, GLASS_FACES, GLASS_KINDS, GLASS_SURFACES, type GlassFace, TEX_SURFACES, type TexSurface, type SurfaceTexture, MAX_TEX_PARTS, CLOUD_METHODS, type CloudMethod, type GlassKind, type GlassSpec, type GlassSurface, LIGHTHOUSE_DEFAULTS, LIGHTHOUSE_MODES, STAR_DEFAULTS, starWeight, SKY_LOOKS, type SkyLook, POOL_FLOORS, SEA_HORIZONS, type SeaHorizon, POOL_SEAS, type PoolSea, PERF_DEFAULTS, type PerfSettings, LIGHT_GAIN_DEFAULT, type LighthouseMode, lighthouseWeight, MOON_MODES, MOON_PHASE_PREVIEWS, SEA_WAVES, type SeaWaves, SHIMMER_ANCHORS, SHIMMER_COLOR_MODES, CURTAIN_FUSES, CURTAIN_SOURCES, CURTAIN_SHAPES, DEBUG_VIEWS, type DebugView, type PrismMotion, type PrismPattern, type PrismSettings, SPOT_MODES, TRAIL_COLOR_MODES, type TrailSettings, type RoomGeometry, type RoomOutput, type RoomRenderSettings, type RoomResolution, type SpotLight, type SpotMode, type SpotSettings, type ViewCalibration, type WindowGeometry, type RoomView, defaultCalibration } from '../room/scene.ts';
 import { SCENES, findScene } from '../scenes/index.ts';
 import type { SceneDef } from '../scenes/types.ts';
 import type { SolarState } from '../solar.ts';
@@ -26,6 +27,7 @@ import { mountTimeControls } from './time-controls.ts';
 import { Vector3 } from 'three';
 import { DAY_KIND_LABEL, WEATHER_MODES, type Weather, type WeatherMode, madeWeather } from '../weather.ts';
 import { type LiveWeather, metAsWeather } from '../met-norway.ts';
+import { metStateText, mountWeatherHud, watchLiveWeather, weatherTableHtml } from './weather-values.ts';
 
 /**
  * room モードを開いたときの既定値（URL で上書きできる）。時刻は現在時刻、窓の位置は天窓（src/main.ts）
@@ -46,7 +48,7 @@ const SPOT_LIGHT_BASE: SpotLight = {
 const SPOT_LIGHT_PLACES: Partial<SpotLight>[] = [{}, { xM: -2.5 }, { xM: 2.5 }, { fromFrontM: 2.0, tiltDeg: 20 }];
 export const spotLightDefault = (i: number): SpotLight => ({ ...SPOT_LIGHT_BASE, ...SPOT_LIGHT_PLACES[i % SPOT_LIGHT_PLACES.length] });
 export const SPOT_DEFAULTS: SpotSettings = {
-  mode: 'auto', kind: 'ambient', ambient: { strength: 1, marginM: 0.5, kelvin: 4000 }, count: 3, onAltDeg: 5, fullAltDeg: -4, showLamp: false,
+  mode: 'auto', kind: 'ambient', ambient: { strength: 1, marginM: 0.5, kelvin: 4000, showPanel: false }, count: 3, onAltDeg: 5, fullAltDeg: -4, showLamp: false,
   lights: Array.from({ length: MAX_SPOTS }, (_, i) => spotLightDefault(i)),
 };
 /** 光の軌跡の既定（部屋の中央・目の高さのあたりに、半径 1.2m で 1,024 本）。既定では出さない（?trails=1 か、パネルで出す） */
@@ -82,7 +84,7 @@ export const PRISM_DEFAULTS: PrismSettings = {
     lineColor: '#ffffff', baseColor: '#ffffff', saturation: 1,
   },
   beams: { count: 8, strength: 2.5, widthM: 0.3, blur: 0.06, deviationDeg: 10, dispersionDeg: 8, ridgeAngleDeg: 0 },
-  curtain: { on: false, amount: 0.35, sizeM: 1.2, stretch: 3, soft: 0.35, shade: 0.05, speed: 0.05, air: 2.5, forward: 0.5, fuse: 'off', source: 'sun', aboveStrength: 0.12, aboveColor: '#fff6e8', aboveAngleDeg: 0, aboveThrough: true, aboveShape: 'shimmer', swayM: 0.35, swaySpeed: 0.5, topM: 0 },
+  curtain: { on: false, amount: 0.35, sizeM: 1.2, stretch: 3, soft: 0.35, shade: 0.05, speed: 0.05, air: 2.5, forward: 0.5, fuse: 'off', source: 'sun', aboveStrength: 0.12, aboveColor: '#fff6e8', aboveAngleDeg: 0, aboveThrough: true, aboveShape: 'shimmer', swayM: 0.35, swaySpeed: 0.5, topM: 0, crossOn: false, crossColor: 0.6, crossSparkle: 0.5 },
 };
 const PRISM_PATTERN_LABEL: Record<PrismPattern, string> = {
   streaks: 'A：日だまりの中に虹の筋（演出寄り）',
@@ -133,6 +135,10 @@ export interface RoomUiHooks {
   save(file: RoomSettingsFile): Promise<void>;
   /** 窓越しに見える空の雲の描き方を変えたとき（シェーダーを作り直すので、部屋を作り直す） */
   onCloudMethod?(): void;
+  /** kiosk（展示）で room の絵を出す。絵だけを画面いっぱいに出し、P・F・W でパネル・FPS・気象データを重ねる（src/ui/kiosk.ts） */
+  kiosk?: boolean;
+  /** kiosk でディスプレイの横幅に合わせて出すとき。計算は展示の 3840×1080 を基準にし（縮めて見る）、ウィンドウに縮めて出す */
+  kioskFit?: boolean;
   /** 今のマウスで動かした視点（保存に入れる。部屋がまだないときは undefined） */
   currentView?(): RoomView | undefined;
   /** 「会場の値を入れる」で入れる値（非公開の会場のデータがあるときだけ。src/main.ts） */
@@ -171,7 +177,7 @@ export interface VenuePreset {
  * @param configSide config/site.json の窓の位置（初期値）
  * @param saved 保存した room の設定（config/room.json の中身。なければ null）。コードの既定に重ね、URL の指定がさらに優先する
  */
-/** ?perf= の値（カンマ区切り：default / sub1 / sunN / smoothN / half / cloudHalf / cloudFew / groupSkip）を、軽くする方法の切り替えに当てる。default は保存した切り替えを捨てて既定に戻す（比べる用） */
+/** ?perf= の値（カンマ区切り：default / sub1 / sunN / smoothN / half / cloudHalf / cloud75 / cloud50 / cloud33 / cloudFew / groupSkip）を、軽くする方法の切り替えに当てる。default は保存した切り替えを捨てて既定に戻す（比べる用） */
 function perfFromUrl(v: string | null, base: PerfSettings): PerfSettings {
   let out = { ...base };
   for (const t of (v ?? '').split(',')) {
@@ -179,6 +185,7 @@ function perfFromUrl(v: string | null, base: PerfSettings): PerfSettings {
     else if (t === 'sub1') out.subsample4 = false;
     else if (t === 'half') out.traceHalf = true;
     else if (t === 'cloudHalf') out.cloudHalf = true;
+    else if (/^cloud(75|50|33)$/.test(t)) { out.cloudHalf = true; out.cloudRes = t === 'cloud75' ? 0.75 : t === 'cloud50' ? 0.5 : 1 / 3; }
     else if (t === 'cloudFew') out.cloudFewSteps = true;
     else if (t === 'groupSkip') out.cloudGroupSkip = true;
     else if (/^sun\d+$/.test(t)) out.sunPoints = Math.min(12, Math.max(1, Number(t.slice(3))));
@@ -206,6 +213,9 @@ export function mountRoomUi(
   const fitShape = (): void => { const m = roomMesh(shape.id); if (m) Object.assign(room, m.size); };
   fitShape();
   const gui = new GUI({ container: el('room-panel', HTMLElement), width: 380, title: 'room' });
+  const kioskHud = hooks.kiosk ? mountKiosk(el('room-panel', HTMLElement)) : null;
+  // W キーで重ねる天気の値（展示モードは kioskHud の枠、room モードはここで作る枠）
+  const wxHud = kioskHud?.weather ?? mountWeatherHud();
   ignoreSliderWheel(gui.domElement);
 
   // 今のマウスで動かした視点（保存する形：位置と見ている点の [x, y, z]）
@@ -231,13 +241,14 @@ export function mountRoomUi(
 
   // 窓：左の壁・右の壁（どちらも壁いっぱい）はそれぞれあり・なし、天井はなし・天井いっぱい・天窓（天井の一部）のどれか。いくつでも組み合わせられる。
   // 計算の上では、1 つ目の窓（左 > 右）と天井の窓で表し、残りの壁の窓は面ぜんたいを開ける（core.ts の uOpenMask）。
-  // URL：?open=left,right,skylight（left・right と、full か skylight を並べる）。前の ?window=left / right / ceiling / skylight / ceiling-left も使える
+  // 奥の壁（正面）は、外す（ガラスも壁もない開口）かどうかだけ選べる（壁いっぱい）。
+  // URL：?open=left,right,back,skylight（left・right・back と、full か skylight を並べる）。前の ?window=left / right / ceiling / skylight / ceiling-left も使える
   const openings: Openings = openingsOf(saved, base);
   const urlChoice = WINDOW_CHOICES.find((w) => w === q.get('window'));
   if (urlChoice) Object.assign(openings, openingsFromChoice(urlChoice, openings));
   if (q.has('open')) {
     const list = (q.get('open') ?? '').split(',');
-    Object.assign(openings, { left: list.includes('left'), right: list.includes('right'), top: list.includes('skylight') ? 'skylight' : list.includes('full') ? 'full' : 'none' });
+    Object.assign(openings, { left: list.includes('left'), right: list.includes('right'), back: list.includes('back'), top: list.includes('skylight') ? 'skylight' : list.includes('full') ? 'full' : 'none' });
   }
   // ?rounds=either / both / all / keep：R の部分（式で描く角の丸み）を窓にするか
   if (q.has('rounds')) {
@@ -258,11 +269,17 @@ export function mountRoomUi(
   let applyPit = (): void => {};
   // R の部分の壁の項目は、式で描く角の丸みがある部屋のときだけ出す（項目は下の「天井の窓」の後で作る）
   const roundsCtl: { c?: { show(v: boolean): unknown } } = {};
+  // 窓枠の項目は、窓の帯のある部屋のときだけ出す（項目は下の「天井の窓」の後で作る）
+  const bandCtl: { c?: { show(v: boolean): unknown } } = {};
+  // 奥の壁を外す項目は、窓の帯のない部屋・曲面でない部屋のときだけ出す
+  const backCtl: { c?: { show(v: boolean): unknown } } = {};
   // 部品ごとの画像の項目は、選んでいる部屋の形のものだけ出す（項目は下の「面の画像」で作る）
   const partFoldersShow: { fn?: () => void } = {};
   const showShape = (): void => {
     const m = roomMesh(shape.id);
-    roundsCtl.c?.show(!!m && m.fillets.length > 0);
+    roundsCtl.c?.show(!!m && m.fillets.length > 0 && !m.band);
+    bandCtl.c?.show(!!m?.band);
+    backCtl.c?.show(!m?.band && !m?.shell);
     partFoldersShow.fn?.();
     shapeInfo.text = !m ? '四角い部屋（寸法は下の値）' : m.shell ? `曲面の部屋（式で描く：平面の形・天井の曲面・天井の穴 ${m.shell.holes.length} つ・奥の窓・横の柱 ${m.shell.columns.length} 本）・幅 ${m.size.widthM.toFixed(3)} × 奥行き ${m.size.depthM.toFixed(3)} × 高さ ${m.size.heightM.toFixed(3)} m${m.pitDepthM ? `。床は水盤（深さ ${m.pitDepthM.toFixed(3)} m）` : ''}${m.warnings.length ? `。${m.warnings.join('。')}` : ''}` : `面 ${m.prims.length} 枚${m.fillets.length || m.frame ? `（ほかに式で描く丸み：${[m.fillets.length ? `角 ${m.fillets.length} か所` : '', m.frame ? '窓枠' : ''].filter(Boolean).join('・')}）` : ''}・幅 ${m.size.widthM.toFixed(3)} × 奥行き ${m.size.depthM.toFixed(3)} × 高さ ${m.size.heightM.toFixed(3)} m${m.pitDepthM ? `。床の穴（深さ ${m.pitDepthM.toFixed(3)} m）は水盤として描く` : ''}${m.warnings.length ? `。${m.warnings.join('。')}` : ''}`;
     for (const c of dimControls) c.show(!m).updateDisplay();
@@ -348,6 +365,10 @@ export function mountRoomUi(
     },
     // ?skyLook=picked で、見える空を選んだ色のまま出して開く（real で部屋と同じ露出で写す）
     skyLook: oneOf(q.get('skyLook') ?? r0.skyLook, SKY_LOOKS, 'real'),
+    // ?poolFloor=flat で、窓の帯のある部屋（room-20261130 など）の床を、R の部屋などと同じ床いっぱいの浅い水盤にして開く（step で STEP のまま）
+    poolFloor: oneOf(q.get('poolFloor') ?? r0.poolFloor ?? 'step', POOL_FLOORS, 'step'),
+    // ?skyGradient=0 で、空を 1 色にして開く（上と地平線の近くの色の差をなくす）
+    skyGradient: q.has('skyGradient') ? q.get('skyGradient') !== '0' : r0.skyGradient ?? true,
     // ?lighthouse=1（または night）で夜に灯台の光を点けて開く。always でいつも、0 で消す
     lighthouse: { ...r0.lighthouse, mode: lighthouseParam(q.get('lighthouse')) ?? oneOf(r0.lighthouse.mode, LIGHTHOUSE_MODES, 'off') },
     // ?stars=1 で夜空に星を描いて開く（0 で描かない）
@@ -427,10 +448,19 @@ export function mountRoomUi(
   };
   fr.add(openings, 'left').name('左の壁を窓に（壁いっぱい）').onChange(applyOpenings);
   fr.add(openings, 'right').name('右の壁を窓に（壁いっぱい）').onChange(applyOpenings);
+  // 奥の壁（正面）を外す。「ガラスの壁」の「奥」を外したときに出る壁も、これで消せる。窓の帯のある部屋は「窓枠を描く」で切り替えるので出さない
+  openings.back ??= false;
+  backCtl.c = fr.add(openings, 'back').name('奥の壁（正面）を外す（壁いっぱいの開口）').onChange(applyOpenings);
+  backCtl.c.show(!roomMesh(shape.id)?.band && !roomMesh(shape.id)?.shell);
   fr.add(openings, 'top', { 'なし': 'none', '天井いっぱい': 'full', '天窓（天井の一部）': 'skylight' }).name('天井の窓').onChange(applyOpenings);
   const cRounds = fr.add(openings, 'rounds', { '残す': 'keep', 'となりの壁・天井のどちらかが窓なら取る': 'either', 'となりの壁・天井が両方とも窓なら取る': 'both', 'いつも取る': 'all' }).name('R の部分（角の丸み）の壁').onChange(applyOpenings);
   roundsCtl.c = cRounds;
-  cRounds.show((roomMesh(shape.id)?.fillets.length ?? 0) > 0);
+  cRounds.show((roomMesh(shape.id)?.fillets.length ?? 0) > 0 && !roomMesh(shape.id)?.band);
+  // 窓の帯のある部屋：窓枠（ガラスのまわりの枠）を描くか。オフで、開口の端までガラス（ガラスを外していれば、何もない開口）。?frame=0 でも外せる
+  if (q.has('frame')) settings.bandFrame = q.get('frame') !== '0';
+  settings.bandFrame ??= true;
+  bandCtl.c = fr.add(settings, 'bandFrame').name('窓枠を描く（ガラスのまわりの枠）');
+  bandCtl.c.show(!!roomMesh(shape.id)?.band);
   const cSkyW = fr.add(openings, 'skyWidthM', 0.2, room.widthM, 0.05).name('天窓の幅（左右、m）').onChange(applyOpenings);
   const cSkyD = fr.add(openings, 'skyDepthM', 0.2, room.depthM, 0.05).name('天窓の奥行き（m）').onChange(applyOpenings);
   const fit = applyOpenings;
@@ -464,6 +494,18 @@ export function mountRoomUi(
   fv.add(settings, 'bounces', 0, 6, 1).name('照り返しの回数').listen();
   fv.add(settings, 'smooth').name('照り返しのざらつきをならす');
   fv.add(settings, 'exposure', 0.1, 8, 0.05).name('露出（明るさ）');
+  // 反射する光の明るさ：面・日だまり・照り返し・水面ごとの倍率（既定はどれも 1。露出は全体、こちらは部分ごと）
+  const lg = settings.lightGain = { ...LIGHT_GAIN_DEFAULT, ...settings.lightGain };
+  const flg = fv.addFolder('反射する光の明るさ（倍率。既定 1）');
+  flg.add(lg, 'wall', 0, 2, 0.01).name('壁の明るさ（光を返す割合）');
+  flg.add(lg, 'floor', 0, 2, 0.01).name('床の明るさ（光を返す割合）');
+  flg.add(lg, 'ceiling', 0, 2, 0.01).name('天井の明るさ（光を返す割合）');
+  flg.add(lg, 'sun', 0, 3, 0.01).name('日だまりの明るさ（壁・床に当たる直射日光）');
+  flg.add(lg, 'bounce', 0, 3, 0.01).name('照り返しの明るさ（跳ね返って照らす光）');
+  flg.add(lg, 'waterReflect', 0, 2, 0.01).name('水面の映り込みの明るさ');
+  flg.add(lg, 'waterBottom', 0, 3, 0.01).name('水を通して見える底の明るさ');
+  flg.add({ reset: (): void => { Object.assign(lg, LIGHT_GAIN_DEFAULT); flg.controllersRecursive().forEach((c) => c.updateDisplay()); } }, 'reset').name('すべて 1 に戻す');
+  flg.close();
   // 重さ：今の設定で 60 フレーム続けて描き、GPU の処理が終わるまで待って 1 フレームの時間を測る（その間は描画が止まる）
   const bench = { text: '' };
   fv.add({ run: async () => {
@@ -479,9 +521,11 @@ export function mountRoomUi(
   fperf.add(settings.perf, 'smoothRadius', { '7×7（既定）': 3, '5×5': 2, '3×3': 1 }).name('照り返しをならす範囲');
   fperf.add(settings.perf, 'traceHalf').name('光をたどる計算を 1 フレームおきにする');
   settings.perf.cloudHalf ??= false;
+  settings.perf.cloudRes ??= 0.5;
   settings.perf.cloudFewSteps ??= false;
   settings.perf.cloudGroupSkip ??= false;
-  fperf.add(settings.perf, 'cloudHalf').name('窓越しの雲を半分の解像度で求める（光のふり・立体の雲。縁が少しやわらかくなる）');
+  fperf.add(settings.perf, 'cloudHalf').name('窓越しの雲を小さい解像度で求める（光のふり・立体の雲。縁が少しやわらかくなる）');
+  fperf.add(settings.perf, 'cloudRes', { '3/4（計算 約 56%）': 0.75, '1/2（計算 約 1/4、既定）': 0.5, '1/3（計算 約 1/9）': 1 / 3 }).name('その解像度（画面の縦横の何倍か）');
   fperf.add(settings.perf, 'cloudFewSteps').name('「簡単な立体」の雲を調べる回数を 12 から 8 に減らす');
   fperf.add(settings.perf, 'cloudGroupSkip').name('雲の群れ方のうち 0 にした方の計算を飛ばす（見た目は変わらない）');
   fperf.add(settings.perf, 'spp', 1, 8, 1).name('1 フレームに追う光線の本数（1 画素あたり、既定 2）');
@@ -496,7 +540,8 @@ export function mountRoomUi(
   const OUTPUT_KINDS = ['view', 'exhibit', 'actual'] as const;
   const resolution: RoomResolution = {
     scale: q.has('scale') && scaleParam >= 0.1 && scaleParam <= 1 ? scaleParam : Math.min(1, Math.max(0.1, base.resolution.scale)),
-    output: oneOf(outParam ?? base.resolution.output, OUTPUT_KINDS, 'view'),
+    // kiosk ではウィンドウ（展示の 3840×1080）いっぱいに出すので、画面の枠の大きさにする
+    output: hooks.kioskFit ? 'exhibit' : hooks.kiosk ? 'view' : oneOf(outParam ?? base.resolution.output, OUTPUT_KINDS, 'view'),
   };
   const look = { upscale: oneOf(q.get('upscale') ?? base.resolution.upscale, ['smooth', 'pixel'] as const, 'smooth') };
   // フレームの速さ：0 = 画面の更新ごと（多くは 60fps）、30 = 30fps に固定。?fps=30 でも指定できる
@@ -701,10 +746,18 @@ export function mountRoomUi(
   fw.add(settings, 'waveAmp', 0, 3, 0.05).name('波の強さ');
   const depthCtl = fw.add(settings, 'poolDepthM', 0.02, 1.5, 0.001).name('水盤の深さ（m）');
   // 床に穴（くぼみ）のある形（STEP）では、水盤の深さはくぼみの深さ（データのまま）にして、スライダーでは変えない
+  // 窓の帯のある部屋（くぼみを式で描く）だけ、床を STEP のまま（深いくぼみ＋床の板）と、R の部屋などと同じ浅い水盤とで切り替えられる
+  const floorCtl = fw.add(settings, 'poolFloor', { 'STEP のまま（奥の深いくぼみと、手前の床の板）': 'step', '浅い水盤（R の部屋などと同じ。床いっぱい、深さはスライダー）': 'flat' }).name('床の水盤の形').onChange(() => applyPit());
   applyPit = (): void => {
-    const pit = roomMesh(shape.id)?.pitDepthM ?? 0;
-    if (pit > 0) settings.poolDepthM = pit;
-    depthCtl.enable(pit <= 0).name(pit > 0 ? '水盤の深さ（m、STEP のくぼみのまま）' : '水盤の深さ（m）').updateDisplay();
+    const m = roomMesh(shape.id);
+    const pit = m?.pitDepthM ?? 0;
+    const flat = !!m?.band && settings.poolFloor === 'flat';
+    floorCtl.show(!!m?.band && pit > 0);
+    // 浅い水盤にしたときは、くぼみの深さのままなら、ほかの部屋の既定の深さ（0.3 m）にする
+    if (flat) { if (Math.abs(settings.poolDepthM - pit) < 1e-6) settings.poolDepthM = 0.3; }
+    else if (pit > 0) settings.poolDepthM = pit;
+    const fixed = pit > 0 && !flat;
+    depthCtl.enable(!fixed).name(fixed ? '水盤の深さ（m、STEP のくぼみのまま）' : '水盤の深さ（m）').updateDisplay();
   };
   applyPit();
   fw.add(settings, 'seaLevelM', -5, 0, 0.05).name('窓の外の水面の高さ（床から m）');
@@ -788,15 +841,17 @@ export function mountRoomUi(
   fc.add(settings, 'windFromDeg', 0, 360, 1).name('風が吹いてくる方位（度、北 0・東 90）');
 
   // 作った天気（試作）：観測データを使わず、日付・場所から計算した天気で、雲の量・厚さ・風を動かす（src/weather.ts。?weather=made、?weatherMode=weekday）
-  // ?weather=met で、メイン側が MET Norway から取った今の天気を使う（取れていない・古すぎる・日時を動かしているときは作った天気）
+  // ?weather=met で、メイン側が MET Norway から取った今の天気を使う（取れていない・古すぎる・日時を動かしているときは作った天気）。
+  // 保存した値（「今の設定を既定にする」）から始め、URL の指定があればそちらを使う（?weather=0 でオフ）
+  const wq = q.get('weather');
   const made = {
-    on: q.get('weather') === 'made' || q.get('weather') === 'met',
-    mode: oneOf(q.get('weatherMode') ?? '', WEATHER_MODES, 'random') as WeatherMode,
-    src: (q.get('weather') === 'met' ? 'met' : 'made') as 'made' | 'met',
+    on: wq === null ? base.weather.on : wq === 'made' || wq === 'met',
+    mode: oneOf(q.get('weatherMode') ?? base.weather.mode, WEATHER_MODES, 'random') as WeatherMode,
+    src: (wq === 'met' || wq === 'made' ? wq : base.weather.src === 'met' ? 'met' : 'made') as 'made' | 'met',
   };
   // メイン側から届く今の天気（アプリのときだけ。開発サーバーのブラウザでは届かない）
-  const live: { w: LiveWeather | null } = { w: window.soracity?.weather ?? null };
-  window.soracity?.onWeather((w) => { live.w = w; });
+  const live: { w: LiveWeather | null } = { w: null };
+  live.w = watchLiveWeather((w) => { live.w = w; });
   let madeSource = '';
   const fwx = gui.addFolder('作った天気（試作）・MET Norway');
   // オンにしたときだけ、雲と雲の影をオンにする（そのあとは、雲の影などをパネルで切り替えられる）。
@@ -825,6 +880,15 @@ export function mountRoomUi(
   let eased: Weather | null = null;
   const EASE_S = 120;
   madeStart();
+  // 今の日時・場所の、作った天気
+  const madeWeatherNow = (): Weather => {
+    const lc = clock.local();
+    const offset = Math.round((Date.UTC(lc.y, lc.mo, lc.d, 0, lc.min) - Math.floor(clock.utcMs / 60000) * 60000) / 60000);
+    const loc = pickLoc(locState.id);
+    return madeWeather({ ...lc, latitude: loc?.latitude ?? 35.69, longitude: loc?.longitude ?? 139.78, utcOffsetMinutes: offset }, made.mode);
+  };
+  // MET Norway の値は「今」の値なので、日時を動かしているとき（1 時間より離れている）は使わない
+  const metUsable = (): boolean => !!live.w && Math.abs(clock.utcMs - Date.now()) < 3600_000;
   // 地上の天気を、雲の設定に移す。雲の高さの風は地上より強いので、地上の風速を 4 倍して 10 m/s 足す
   const applyMade = (): void => {
     const t = performance.now();
@@ -832,12 +896,8 @@ export function mountRoomUi(
     if (t - madeAt < 500) return;
     const dtS = Number.isFinite(madeAt) ? (t - madeAt) / 1000 : Infinity;
     madeAt = t;
-    const lc = clock.local();
-    const offset = Math.round((Date.UTC(lc.y, lc.mo, lc.d, 0, lc.min) - Math.floor(clock.utcMs / 60000) * 60000) / 60000);
-    const loc = pickLoc(locState.id);
-    const mw = madeWeather({ ...lc, latitude: loc?.latitude ?? 35.69, longitude: loc?.longitude ?? 139.78, utcOffsetMinutes: offset }, made.mode);
-    // MET Norway の値は「今」の値なので、日時を動かしているとき（1 時間より離れている）は使わない
-    const lw = made.src === 'met' && live.w && Math.abs(clock.utcMs - Date.now()) < 3600_000 ? live.w : null;
+    const mw = madeWeatherNow();
+    const lw = made.src === 'met' && metUsable() ? live.w : null;
     let w = lw ? metAsWeather(lw.reading, mw) : mw;
     if (made.src === 'met') {
       // 指数的に近づける（風向きは角度の近い方へ）。作った天気だけのときは、日時を動かしてもすぐ追うよう、近づけない
@@ -861,6 +921,33 @@ export function mountRoomUi(
     settings.windFromDeg = Math.round(w.windFromDeg);
     fc.controllers.forEach((c) => c.updateDisplay());
   };
+
+  // 天気の値を見る：MET Norway の値・作った天気・画面に使っている値を並べる（「天気で雲・風を動かす」がオフでも出す）
+  const fwv = fwx.addFolder('天気の値を見る');
+  const wxBox = document.createElement('div');
+  wxBox.className = 'wx-values';
+  wxBox.style.cssText = 'padding:6px 8px;font-size:11px;line-height:1.5;overflow-x:auto';
+  // 列の見出し：MET = MET Norway の値、使用中 = 画面（雲・風）に使っている値
+  (fwv as unknown as { $children: HTMLElement }).$children.appendChild(wxBox);
+  let wxShownAt = -Infinity;
+  const showWeatherValues = (): void => {
+    const t = performance.now();
+    const hudOn = !wxHud.hidden;
+    if ((fwv._closed && !hudOn) || t - wxShownAt < 500) return;
+    wxShownAt = t;
+    const mw = madeWeatherNow();
+    const use = madeNow;
+    // 0〜3 時は、前の日の値からその日の型の値へ移っている途中（src/weather.ts の BLEND_MIN）。型はその日のものなので、値と食い違って見える
+    const blending = clock.local().min < 180;
+    const blendNote = blending ? '作った天気：0〜3 時は、前の日の値からその日の型の値へ移っている途中（型はその日のもの）' : '';
+    const useState = !made.on ? '画面に使っている値：なし（「天気で雲・風を動かす」がオフ）' : `画面に使っている値：${madeSource}${made.src === 'met' ? '。切り替え・新しい予報のときは約 2 分かけて近づける' : ''}`;
+    const esc = (v: string): string => v.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    const html = weatherTableHtml({ live: live.w, made: mw, nowMs: clock.utcMs, use, notes: [metStateText(live.w, metUsable()), useState, blendNote] })
+      + (use ? `<div style="margin-top:4px">${esc(`雲の設定に移した値：雲の量 ${settings.cloudAmount.toFixed(2)}・雲の濃さ ${settings.cloudOpacity.toFixed(2)}・雲の流れる速さ ${settings.windMS} m/s・風の方位 ${settings.windFromDeg}°`)}</div>` : '');
+    if (!fwv._closed) wxBox.innerHTML = html;
+    if (hudOn) wxHud.innerHTML = `<div><b>気象データ</b>（W で閉じる）</div>${html}`;
+  };
+  fwv.close();
 
   // スクリーン：visuals の映像を、奥の壁のスクリーンに投影したように映す（調整値は config/visuals.json の保存値）
   const fs = gui.addFolder('スクリーン');
@@ -894,6 +981,8 @@ export function mountRoomUi(
   }
   // ?curtainSource=above で、光のカーテンを日差しとは別の、真上から降りる光にする（sun で日差し）
   // ?curtainTop=12（上端の高さ m）・?curtainSway=0.6（左右の揺れ幅 m）・?curtainShape=noise で、真上の光のカーテンを試す
+  // ?curtainCross=1 で、真上の光のカーテンが日差しと交わる所を強める
+  if (q.has('curtainCross')) pr.curtain.crossOn = q.get('curtainCross') !== '0';
   if (q.has('curtainTop')) pr.curtain.topM = Math.max(0, Number(q.get('curtainTop')) || 0);
   if (q.has('curtainSway')) pr.curtain.swayM = Math.max(0, Number(q.get('curtainSway')) || 0);
   if (q.has('curtainShape')) pr.curtain.aboveShape = oneOf(q.get('curtainShape') ?? '', CURTAIN_SHAPES, 'shimmer');
@@ -977,6 +1066,9 @@ export function mountRoomUi(
     pzI.add(pr.curtain, 'topM', 0, 40, 0.1).name('カーテンの上端の高さ（m、床から。0 で天井まで。天井より高くすると天井の上まで伸びる）'),
     pzI.add(pr.curtain, 'aboveAngleDeg', 0, 180, 1).name('カーテンの向き（度。0 = 奥行き、90 = 左右。細長いすき間のとき）'),
     pzI.add(pr.curtain, 'aboveThrough').name('天井・壁をすり抜ける（オフで窓・ガラスを通る所だけ）'),
+    pzI.add(pr.curtain, 'crossOn').name('日差しと交わる所を強める（空気の中の筋が日差しの中を通る所・床でカーテンと日だまりが重なる所。夜は月明かり）'),
+    pzI.add(pr.curtain, 'crossColor', 0, 1, 0.01).name('交わる所の色の鮮やかさ'),
+    pzI.add(pr.curtain, 'crossSparkle', 0, 1, 0.01).name('交わる所で瞬く光の点の量'),
   );
   showAbove();
   const cFuse = pzI.add(pr.curtain, 'fuse', {
@@ -1109,6 +1201,8 @@ export function mountRoomUi(
   fa.add(spot.ambient, 'strength', 0, 5, 0.01).name('明るさ');
   fa.add(spot.ambient, 'marginM', 0, Math.min(room.widthM, room.depthM) / 2 - 0.1, 0.05).name('光る面：天井の端から内側へ（m）');
   fa.add(spot.ambient, 'kelvin', 1800, 10000, 50).name('色温度（K）');
+  spot.ambient.showPanel ??= false;
+  fa.add(spot.ambient, 'showPanel').name('光る面を描く（照らす光は変わらない）');
   // スポットライト
   const cCount = fl.add(spot, 'count', 1, MAX_SPOTS, 1).name('台数').onChange(() => showLights());
   const cLamp = fl.add(spot, 'showLamp').name('ライトの器具を描く（照らす光は変わらない）');
@@ -1150,6 +1244,7 @@ export function mountRoomUi(
     i === 0 ? `太陽 ${alts[i]}° 以下` : i === alts.length - 1 ? `太陽 ${alts[i]}° 以上` : `太陽 ${alts[i]}°`;
   // 空の見え方：リアル（部屋と同じ露出で写すので、選んだ色より暗くくすむ）か、見える空だけ選んだ色のまま
   fpal.add(settings, 'skyLook', { 'リアル（部屋と同じ露出で写す）': 'real', '選んだ色のまま（見える空だけ）': 'picked' }).name('空の見え方');
+  fpal.add(settings, 'skyGradient').name('空の上と地平線の近くの色の差（グラデーション。オフで 1 色）');
   const fk = fpal.addFolder('日差しの色温度（K）');
   PALETTE_KELVIN_ALTS.forEach((_, i) => fk.add(pal.kelvin as unknown as Record<string, number>, String(i), 1000, 12000, 50).name(altLabel(PALETTE_KELVIN_ALTS, i)).onChange(palChanged));
   const fsk = fpal.addFolder('空の色（上・地平線の近く）');
@@ -1248,9 +1343,12 @@ export function mountRoomUi(
 
   // 保存する中身（パネルの今の値）
   const collect = (): RoomSettingsFile => {
-    const { window: _w, spot: _s, debugView: _d, debugSky: _k, ...render } = settings;
+    const { window: _w, spot: _s, debugView: _d, debugSky: _k, ...now } = settings;
+    // 天気で雲・風を動かしているときは、雲・風の値は天気が決めたものなので、オンにする前の値（自分で合わせた値）を保存する
+    const render = { ...now, ...(made.on ? madeBefore ?? {} : {}) };
     return {
       version: 1, windowSide: state.side, room: { ...room }, window: { ...win }, render, screenScene: screen.id,
+      weather: { on: made.on, src: made.src, mode: made.mode },
       spot: { ...spot, lights: spot.lights.map((l) => ({ ...l })) },
       resolution: { ...resolution, upscale: look.upscale, fps: pace.fps }, palette: { kelvin: [...pal.kelvin], sky: pal.sky.map((c) => ({ ...c })) }, calibration: { ...calib }, guides: { ...guides }, warp: { ...warpPct },
       // マウスで動かした視点（次に開いたとき、この視点から始める）
@@ -1303,12 +1401,14 @@ export function mountRoomUi(
       const realMoon = mn.mode === 'real' || mn.mode === 'realFull' || mn.mode === 'realSky' || mn.mode === 'realFloor';
       const { sun, light } = s;
       applyMade();
+      showWeatherValues();
       const windowText = openingsText(openings, room);
       // FPS の行は色を付ける：60 以上は緑、50〜60 は黄、50 未満は赤（画面の更新が 60 で頭打ちのとき、59.6 などになるので四捨五入でくらべる）
       const fpsRound = Math.round(fps);
       const fpsLine = document.createElement('span');
       fpsLine.className = fpsRound >= 60 ? 'fps-ok' : fpsRound >= 50 ? 'fps-mid' : 'fps-low';
       fpsLine.textContent = `FPS ${fps.toFixed(1)}（1 フレーム ${(1000 / Math.max(1, fps)).toFixed(1)} ms）${fpsLimit > 0 ? `  上限 ${fpsLimit}fps${fps < fpsLimit - 3 ? '  ※ 上限に届いていない' : ''}` : fps < 55 ? '  ※ 60fps に届いていない' : ''}`;
+      if (kioskHud && !kioskHud.fps.hidden) kioskHud.fps.textContent = `${fpsLine.textContent}\n描画 ${BACKEND_LABEL[backend]}  計算 ${size.width}×${size.height}（${Math.round(resolution.scale * 100)}%）\n${clock.format()}`;
       const rest = [
         clock.format(),
         `太陽  方位 ${sun.azimuth.toFixed(1)}°  高度 ${sun.altitude.toFixed(1)}°`,
@@ -1350,7 +1450,7 @@ const SCALE_PRESETS = [1, 0.75, 0.5, 1 / 3, 0.25];
 
 /**
  * 原寸で見ている間だけ画面の上に出す帯。パネルが隠れるので、倍率の切り替えと戻るボタンをここに置く。
- * 数字キー 1〜5 で倍率（100%・75%・50%・33%・25%）、P で引き伸ばし方、Esc で「縮めて見る」に戻る
+ * 数字キー 1〜5 で倍率（100%・75%・50%・33%・25%）、I で引き伸ばし方、Esc で「縮めて見る」に戻る
  */
 function mountActualBar(onScale: (s: number) => void, onBack: () => void, onTogglePixel: () => void) {
   const bar = document.createElement('div');
@@ -1365,7 +1465,7 @@ function mountActualBar(onScale: (s: number) => void, onBack: () => void, onTogg
     return b;
   });
   const pixel = document.createElement('button');
-  pixel.title = '引き伸ばし方（キー P）';
+  pixel.title = '引き伸ばし方（キー I）';
   pixel.onclick = onTogglePixel;
   const back = document.createElement('button');
   back.textContent = '戻る（Esc）';
@@ -1376,7 +1476,7 @@ function mountActualBar(onScale: (s: number) => void, onBack: () => void, onTogg
     if (bar.hidden || e.metaKey || e.ctrlKey || e.altKey || e.target instanceof HTMLInputElement) return;
     const i = Number(e.key) - 1;
     if (Number.isInteger(i) && i >= 0 && i < SCALE_PRESETS.length) onScale(SCALE_PRESETS[i]!);
-    else if (e.key === 'p' || e.key === 'P') onTogglePixel();
+    else if (e.key === 'i' || e.key === 'I') onTogglePixel();
     else if (e.key === 'Escape' && !document.fullscreenElement) onBack();
   });
   return {
@@ -1456,6 +1556,7 @@ export function openingsText(o: Openings, room: RoomGeometry): string {
   const parts = [
     ...(o.left ? ['左の壁いっぱい'] : []),
     ...(o.right ? ['右の壁いっぱい'] : []),
+    ...(o.back ? ['奥の壁なし'] : []),
     ...(o.top === 'full' ? [`天井いっぱい（${room.widthM.toFixed(2)}m × ${room.depthM.toFixed(2)}m）`] : o.top === 'skylight' ? [`天窓 幅 ${o.skyWidthM.toFixed(2)}m × 奥行き ${o.skyDepthM.toFixed(2)}m`] : []),
   ];
   return parts.join(' ＋ ') || 'なし';
@@ -1504,10 +1605,11 @@ export function codeDefaults(room: RoomGeometry, configWindow: WindowGeometry) {
     // 既定は窓なし（左右の壁・天井とも白い壁）。窓の位置と大きさは、窓を開けたときのためのもの
     window: defaultWindow('left', room, configWindow),
     render: {
-      exposure: 2.5, skyLook: 'real' as SkyLook, bounces: 3, smooth: true,
+      exposure: 2.5, skyLook: 'real' as SkyLook, skyGradient: true, poolFloor: 'step' as const, bounces: 3, smooth: true,
       seaView: ROOM_DEFAULTS.seaView as boolean, seaRipples: false, pool: ROOM_DEFAULTS.pool as boolean, poolReflect: ROOM_DEFAULTS.poolReflect as boolean,
       waveAmp: ROOM_DEFAULTS.waveAmp as number, poolDepthM: 0.3, seaLevelM: -1, seaWaves: 'fft' as SeaWaves, seaCompare: false, location: 'venue', roomModel: 'box',
-      openings: { left: false, right: false, top: 'none' as WindowTop, skyWidthM: Math.round(room.widthM * 0.4 * 20) / 20, skyDepthM: Math.round(room.depthM * 0.5 * 20) / 20, rounds: 'keep' as Openings['rounds'] },
+      openings: { left: false, right: false, top: 'none' as WindowTop, skyWidthM: Math.round(room.widthM * 0.4 * 20) / 20, skyDepthM: Math.round(room.depthM * 0.5 * 20) / 20, rounds: 'keep' as Openings['rounds'], back: false },
+      bandFrame: true, lightGain: { ...LIGHT_GAIN_DEFAULT },
       glass: { right: false, left: false, ceiling: false, front: false, back: false },
       glassSpecs: Object.fromEntries(GLASS_FACES.map((f) => [f, { ...GLASS_SPEC_DEFAULT }])) as Record<GlassFace, GlassSpec>,
       // 面に貼る画像：既定はどの面も貼らない
@@ -1528,6 +1630,8 @@ export function codeDefaults(room: RoomGeometry, configWindow: WindowGeometry) {
       plants: defaultPlants(room.widthM, room.depthM),
     },
     screenScene: 'light-clouds',
+    // 作った天気・MET Norway：天気で雲・風を動かすか・出どころ（made / met）・日ごとの天気の選び方（random / weekday）
+    weather: { on: false, src: 'made' as string, mode: 'random' as string },
     palette: defaultPalette() as PaletteTable,
     spot: { ...SPOT_DEFAULTS, lights: SPOT_DEFAULTS.lights.map((l) => ({ ...l })) } as SpotSettings,
     // 計算の解像度は 75%（展示 PC の Mac mini（M5 Pro）で 3840×1080・60fps に収まる見込みの倍率。docs/hardware.md 5.6 節）

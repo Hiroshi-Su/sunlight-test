@@ -291,10 +291,10 @@ export class GpuOcean {
   }
 
   /** 時刻 timeS（秒）の海面を作り、縮小した段（ミップマップ）も作る */
-  run(encoder: GPUCommandEncoder, timeS: number): void {
+  run(encoder: GPUCommandEncoder, timeS: number, timestampWrites?: GPUComputePassTimestampWrites): void {
     const t = ((timeS % OCEAN_PERIOD_S) + OCEAN_PERIOD_S) % OCEAN_PERIOD_S;
     this.device.queue.writeBuffer(this.params, 0, new Float32Array([t, OCEAN_CASCADES[0].sizeM, OCEAN_CASCADES[1].sizeM, 0]));
-    const pass = encoder.beginComputePass({ label: 'ocean' });
+    const pass = encoder.beginComputePass({ label: 'ocean', timestampWrites });
     const groups = OCEAN_N / 16;
     pass.setPipeline(this.spectrum.pipeline);
     pass.setBindGroup(0, this.spectrum.bind);

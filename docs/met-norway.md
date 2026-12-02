@@ -4,7 +4,7 @@
 
 読んだページ：[Terms of Service](https://api.met.no/doc/TermsOfService)（2026-11-05 改訂）・[License](https://api.met.no/doc/License)・[FAQ](https://api.met.no/doc/FAQ)・[Locationforecast 2.0 の説明](https://api.met.no/weatherapi/locationforecast/2.0/documentation)・[HowTO](https://docs.api.met.no/doc/locationforecast/HowTO)・[Getting Started](https://docs.api.met.no/doc/GettingStarted)・[データの形](https://docs.api.met.no/doc/locationforecast/datamodel)・[Locationforecast の FAQ](https://docs.api.met.no/doc/locationforecast/FAQ)・[状態コード](https://docs.api.met.no/doc/StatusCodes)・[Web からの使い方](https://docs.api.met.no/doc/WebClients)（下書き）・[Nowcast 2.0](https://api.met.no/weatherapi/nowcast/2.0/documentation)
 
-まだ読んでいないページ：出典の書き方のくわしい決まり（[Licensing and crediting](https://www.met.no/en/free-meteorological-data/Licensing-and-crediting)）・お知らせのメーリングリストの案内（`/doc/support`）。
+まだ読んでいないページ：出典の書き方のくわしい決まり（[Licensing and crediting](https://www.met.no/en/free-meteorological-data/Licensing-and-crediting)）。お知らせのメーリングリストの案内は 2026-12-01 に読んだ（4.2.7 節）。
 
 ## 1. まとめ
 
@@ -93,6 +93,7 @@ Weather data: Japan Meteorological Agency; based on data from MET Norway (CC BY 
 
 - どこまで先か：「for the next nine days」（[説明](https://api.met.no/weatherapi/locationforecast/2.0/documentation)）と「It is used for forecasts from 0 to 10 days.」（[データの形](https://docs.api.met.no/doc/locationforecast/datamodel)）の 2 つの記載がある
 - 1 時間ごとの部分の長さ：北欧は 0〜60 時間（記載あり）。**日本（北欧以外）は記載なし**。もとの ECMWF のモデルは公開データで 90 時間まで 1 時間ごとなので、2 日半〜4 日ほどと見込む（推測）。規約を受け入れた後の最初の取得で確かめる
+  - → 2026-11-30 に実際に取った表では、**約 64 時間（2 日半）**だった（4.2 節）
 - 今の時刻から始まるのか、少し前の時刻も入るのかも、記載なし
 
 **2. 表は MET Norway の側で 6 時間ごとに作り直される**（日本を含む北欧以外。1 日 4 回）。作り直されるまでは、何度取っても同じ表が返る。
@@ -112,6 +113,110 @@ Weather data: Japan Meteorological Agency; based on data from MET Norway (CC BY 
 | 22:24 | 聞く → 作り直されていた | 予報 C に置き換え |
 
 **6. 取れなかったとき**：手元の表を使い続け、10 → 20 → 40 → 60 分後に取り直す。表には 9〜10 日先まで入っているので、しばらくは予報の値が使える。最後に取れてから 24 時間を過ぎたら、作った天気に切り替える。表はファイル（`data/weather-cache.json`）に保存するので、起動し直しても続きから使える。
+
+## 4.2 いつ新しくなるのか・いつ取りに行くのがよいか（2026-12-01）
+
+2026-11-30 に実際に取った答え（`data/weather-cache.json`・ログ）と、公式の説明（[利用規約](https://docs.api.met.no/doc/TermsOfService)・[FAQ](https://docs.api.met.no/doc/locationforecast/FAQ)・[使い方](https://docs.api.met.no/doc/locationforecast/HowTO)・[データの形](https://docs.api.met.no/doc/locationforecast/datamodel)・[JSON の説明](https://docs.api.met.no/doc/ForecastJSON.html)・[サポート](https://docs.api.met.no/doc/support)）で確かめた。
+
+### 4.2.1 1 回で取れる表（実際のデータで確かめた）
+
+| | 実際に取った表（2026-11-30 23:21 JST に取得） | 公式の説明 |
+|---|---|---|
+| どこから | 取った時刻の直前の正時（14:00 UTC）から | 記載なし |
+| どこまで | 9.4 日先（226 時間・時刻 92 個） | 「9 日先まで」「0〜10 日」 |
+| 1 時間ごと | 最初の約 64 時間 | 「1〜60 時間は 1 時間ごと」「最初の 50〜60 個だけ」 |
+| その先 | 6 時間ごと | 「60 時間〜10 日は 6 時間ごと」 |
+
+4.1 節で「日本は記載なし。2 日半〜4 日ほどと見込む」と書いた 1 時間ごとの部分は、**約 2 日半（64 時間）**だった。
+
+### 4.2.2 何時に新しくなるか
+
+- 公式の説明は「北欧以外は 6 時間ごとに更新（1 日 4 回）。もとは ECMWF の全世界のモデル（HRES）」。
+- **何時に新しくなるかは公開されていない**。むしろ、場所ごとにわざとずらしている：「Requests are cached for a random interval so that the update change time varies from location to location.」（[説明](https://api.met.no/weatherapi/locationforecast/2.0/documentation)）、「The forecast is now updated at different times depending on location.」（FAQ）。
+- 実際に取った表の `updated_at`（MET Norway が表を作った時刻）は次のとおり。間隔は 4〜6 時間で、毎回「正時の 18〜20 分過ぎ」だった。まだ 4 回分しかないので、決まった時刻とは言えない。
+
+| 取った時刻（JST） | 表を作った時刻 `updated_at`（JST） |
+|---|---|
+| 11/30 09:54 | 11/30 08:20 |
+| 11/30 15:17 | 11/30 14:18 |
+| 11/30 18:27 | 11/30 18:20 |
+| 11/30 23:21 | 11/30 22:18 |
+
+- もとの ECMWF のモデルは 1 日 4 回（0・6・12・18 時 UTC）計算し、結果が出るのは数時間後。MET Norway はそれを場所に合わせて補間するだけ（「The only adjustment is interpolation from model grid points to the specific location and an adiabatic height adjustment of air temperature.」FAQ）なので、**中身の数字が変わるのは、新しいモデルの結果が入ったときだけ**と考えられる（公式の明言はない）。`updated_at` が 4 時間で変わっているので、数字の変わらない作り直しが間に入っている可能性もある。
+- `https://api.met.no/weatherapi/locationforecast/2.0/status` は、サービス全体の最後の更新時刻（`last_update`）だけを返す。場所ごとの更新時刻はわからない。
+
+### 4.2.3 「新しくなる前に取っても、中身は同じか」
+
+ほぼそのとおり。新しいモデルの結果が入るまでは、何度取っても**同じ予報の数字**が返る。違うのは次の 2 つだけ：
+
+- 表の始まり：取った時刻の直前の正時からになるので、過ぎた時刻の行が落ちる（先の時刻の数字は同じ）。
+- 同じ表を持っているのに取り直すと、本文（約 60 KB）をもう一度受け取ることになる。これを避けるのが `If-Modified-Since`：前の答えの `Last-Modified` をそのまま付けて聞くと、変わっていなければ `304`（本文なし、数百バイト）だけが返る（使い方のページ 10 番、利用規約）。今の作り（`electron/weather.ts`）はこれをしている。
+
+### 4.2.4 新しくなる時刻に合わせて取る方が効率的か
+
+結論：**今の「3 時間ごと ＋ 毎回ずらす ＋ If-Modified-Since」のままでよい**。新しくなる時刻に合わせる作りにはしない。
+
+- 時刻が公開されておらず、場所ごとにわざとずらしているので、合わせる時刻を決められない。
+- 利用規約が、合わせることをはっきり止めている：「Don't schedule many requests at the same time, e.g. every hour on the dot or when the forecast model runs are finished.」「Add a random number of minutes to the scheduled hour as our data are continously updated.」。FAQ にも「Under no circumstance must you schedule requests to repeat at XX:00 o'clock!」とある。
+- 3 時間ごとでも、通信はとても少ない：1 日 8 回のうち、新しくなっていない回は `304` だけ（本文なし）。新しい表を受け取るのは 1 日 4 回ほどで、合わせて 1 日 250 KB ほど。
+- 3 時間ごとにすると、新しくなってから受け取るまでの遅れは最大 3 時間（平均 1.5 時間）。予報は 1 時間ごとの値を 9 日先まで持っているので、映像への影響は小さい（新しい予報で数字が少し変わるだけ）。
+- 3 時間より短くはできない（北欧以外は「every 3rd hour」より短く同じ問い合わせをしない、利用規約・説明）。また、応答の `Expires`（取ってから約 30 分）より前には取らない。
+
+もし遅れを減らしたくなったら、規約の範囲でできるのは「新しくなった時刻（`updated_at`）を記録し続けて、よく新しくなる時刻の少し後（数分〜数十分ずらす）に 3 時間ごとの予定をずらす」くらい。効くのは平均 1.5 時間の遅れが少し縮むだけなので、今はしない。
+
+### 4.2.5 「304」とは（2026-12-01）
+
+Web のサーバーが返す「前に渡したものから変わっていません」という返事の番号（HTTP のステータスコード「304 Not Modified」）。
+
+1. 最初に予報の表（約 60 KB）を受け取るとき、「この表は何時に作ったか」（`Last-Modified`）も一緒に受け取って保存する。
+2. 3 時間後に聞きに行くとき、その時刻を付けて「これより新しいものはありますか？」と聞く（`If-Modified-Since`）。
+3. 新しくなっていなければ **304**「変わっていません」とだけ返る（表は送られてこない。数百バイト）。保存してある表を使い続ける。新しくなっていれば **200** と新しい表が返るので、手元の表を置き換える。
+
+例え：「今日の朝刊はもう持っています。夕刊は出ましたか？」と聞き、出ていなければ「まだです」とひと言で済む。3 時間ごと（1 日 8 回）に聞いても、表を受け取るのは新しくなったとき（1 日 4 回ほど）だけ。MET Norway の利用規約でも、このやり方で取りに来るよう決められている。
+
+### 4.2.6 3 時間ごとと 6 時間ごとの違い（2026-12-01）
+
+予報は 6 時間ごとに新しくなるが、時刻はわからない。こちらが聞きに行く時刻とのずれが、遅れ（新しくなってから受け取るまで）を決める。
+
+| 聞きに行く間隔 | 遅れの平均 | 遅れの最大 | 最新でない予報を使っている時間の割合 |
+|---|---|---|---|
+| 3 時間ごと（今） | 1.5 時間 | 3 時間 | 約 25%（1 日のうち約 6 時間） |
+| 6 時間ごと | 3 時間 | 6 時間 | 約 50%（1 日のうち約 12 時間） |
+
+割合は「遅れの平均 ÷ 6 時間（新しくなる間隔）」。
+
+- 6 時間ごとに特有の弱点：間隔が更新の間隔と同じなので、聞きに行く時刻と更新の時刻の関係が毎回ほぼ同じになる。「更新の直前に聞きに行く」並びになると、毎回ほぼ 6 時間遅れのままが続く（毎回数分ずらしても、6 時間に対して小さく抜け出せない）。3 時間ごとなら 6 時間の間に 2 回聞くので、どんな並びでも遅れは 3 時間まで。実際の更新の間隔は 4 時間のときもあった。
+- 影響の大きさ：次の予報との差は、数時間先の雲量・気温が少し変わる程度で、映像への影響は大きくない。
+- 6 時間ごとにすると聞きに行く回数は 1 日 8 回 → 4 回に減るが、新しくなっていない回は 304 だけなので、減る通信はわずか。
+- 結論：通信の節約はほとんどないのに遅れが倍になり、運が悪いと毎回 6 時間遅れになるので、**3 時間ごとのままがよい**。3 時間は規約で許される最も短い間隔（北欧以外）。
+
+**「遅れ」とは何か**：同じ 6 時間の中なら、何度取っても同じデータ。ここで言う遅れは、**MET Norway の側ではもう新しい予報ができているのに、こちらはまだ古い予報を使っている時間**のこと。
+
+```
+8:20  予報 A ができる
+14:10 こちらが取る → 予報 A（この時点の最新。ここまでは遅れていない）
+14:20 予報 B ができる  ← ここから、MET には B があるのに、こちらは A のまま
+20:10 こちらが次に取る → やっと B
+```
+
+- 3 時間ごとなら 17:10 にも取るので、A のまま使う時間は約 3 時間で済む。
+- 取る間隔を更新と同じ 6 時間にしても、更新の時刻が公開されていないので、狙って直後に取ることはできない。
+- ただし**データが無くなるわけではない**。予報の表は 9 日先まで入っているので、古い予報 A にも今の時刻の値はある。違うのは、その値が 6 時間前に予想されたものか、新しい計算で予想されたものかだけ。新しい予報ほど当たりやすいが、数時間の差なら雲量・気温が少し変わる程度。「6 時間ごとでも映像として困ることはほぼないが、3 時間ごとの方が少し新しい予想を使える」。
+
+**6 時間ごとで遅れが続く場面の例**（予報が 8:20・14:20・20:20・2:20 に新しくなるとする。11/30 に実際に作られた時刻は、毎回「正時の 18〜20 分過ぎ」だった）
+
+- 場面 1：毎朝 8:10 に展示を起動し、6 時間ごとに取る。8:10・14:10・20:10 と、毎回新しくなる 10 分前に取るので、いつも「ひとつ前の予報」を受け取って次の 6 時間使う。翌朝も 8:10 に起動すれば同じ並びに戻り、毎日続く。
+- 場面 2：「0・6・12・18 時に取る」と時計の時刻で決めた作りで、予報が新しくなるのがそのすぐ後（6:20・12:20…）。時刻が固定なので、ずっと抜け出せない。
+- 今の作り（前に取った時刻から 3 時間後＋ランダムに 0〜10 分）では、時計の時刻に合わせないので場面 2 は起きない。仮に 6 時間ごとにすると、場面 1 のように起動した時刻しだいで悪い並びに入ることがある。ランダムに足す分（平均 5 分）だけ毎回後ろにずれるので、いずれ抜け出すが、数回（半日〜1 日以上）続くことがある。
+- 3 時間ごとなら、同じ 8:10 起動でも 11:10 に 8:20 の予報、17:10 に 14:20 の予報を受け取り（14:10 は 304）、遅れは最大約 3 時間。
+- 予報が新しくなる時刻は、MET Norway が場所ごとにわざとずらしていて決まっておらず、実際の間隔も 4〜6 時間だった。なので、ぴったり 6 時間ごとの並びがずっと続くとは限らない。
+
+### 4.2.7 お知らせのメーリングリスト（api-users）
+
+- 何のためか：MET Norway が API の利用者に連絡するための、流れの少ないリスト。「This is this is the _only channel_ on which we will communicate planned changes outside the API itself」（[サポート](https://docs.api.met.no/doc/support)）。規約の変更もここで知らされる。
+- 必須ではないが強く勧められている：「we strongly suggest you subscribe to either our api-users mailing list or the RSS feed.」（利用規約）。RSS は https://api.met.no/feed/news ・ https://api.met.no/feed/changelog （メーリングリストより後に出る）。
+- 登録のしかた：http://lists.met.no/mailman/listinfo/api-users で登録するか、`api-users-request@lists.met.no` に件名「subscribe」でメールを送る。確認のメールが届くので、返事をして登録が終わる。登録するとメールアドレスが MET Norway に保存される（いつでも外せて、外すと消される）。
+- 2026-12-01 時点では**まだ登録していない**。検証の間は担当者のメールアドレスで登録し、保守の体制が決まったら役割のアドレスに替える。
 
 ## 5. 作り方（準備したもの・これから作るもの）
 

@@ -6,7 +6,7 @@ import { type WindowSide, wallWindowSide } from '../config.ts';
 import { type RGB, kelvinToRgb } from '../palette.ts';
 import { DriftBlend } from '../scenes/shader.ts';
 import { SUN_ANGULAR_RADIUS_DEG, directSunFactor, skyBrightness } from './daylight.ts';
-import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, GLASS_FACES, GLASS_FACE_INDEX, GLASS_SURFACES, type GlassSpec, TEX_SURFACES, MAX_TEX_PARTS, CLOUD_METHODS, type CloudMethod, moonLightCurve, moonPhaseBrightness, moonSkyCurve, PRISM_PATTERNS, type OrganicLook, type PrismMotion, type RoomGeometry, type RoomInput, type RoomRenderSettings, type RoomScreenImage, type SpotLight, cloudFlowDir, acesInverse, effectiveSeaLevel, poolSeaMask, lighthouseProfile, lighthouseWeight, moonDirection, moonWeight, spotPose, starAxes, starWeight, spotWeight, toThree, windowRect } from './model.ts';
+import { LIGHT_GAIN_DEFAULT, MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, GLASS_FACES, GLASS_FACE_INDEX, GLASS_SURFACES, type GlassSpec, TEX_SURFACES, MAX_TEX_PARTS, CLOUD_METHODS, type CloudMethod, moonLightCurve, moonPhaseBrightness, moonSkyCurve, PRISM_PATTERNS, type OrganicLook, type PerfSettings, type PrismMotion, type RoomGeometry, type RoomInput, type RoomRenderSettings, type RoomScreenImage, type SpotLight, cloudFlowDir, acesInverse, effectiveSeaLevel, poolSeaMask, lighthouseProfile, lighthouseWeight, moonDirection, moonWeight, spotPose, starAxes, starWeight, spotWeight, toThree, windowRect } from './model.ts';
 import { MAX_FILLETS, MAX_ROOM_PRIMS, type RoomMesh, type RoomPrim, type Vec3 } from './step.ts';
 import { MAX_SHELL_COLUMNS, MAX_SHELL_HOLES } from './step-shell.ts';
 import { MAX_TEXTURES, type TexturePixels, texturePixels } from './textures.ts';
@@ -159,13 +159,29 @@ export interface TextureSet {
  */
 /** I：光のカーテンの筋を求める画像を、画面の縦横何分の 1 にするか（画素の数は 2 乗分の 1） */
 export const CURTAIN_DIV = 4;
-/** 窓越しに見える雲を小さい画像で求めるときの縮め方（縦横 1/n。perf.cloudHalf） */
-export const CLOUD_DIV = 2;
+/** 光のカーテンの筋を、前のフレームと混ぜてなじませる時間（秒）。長いほどざらつきが消えるが、筋の動きに少し遅れて付いてくる */
+const CURT_BLEND_S = 0.2;
+/** 太陽・月の向きや空の色が、時刻とともに少しずつ変わるときに残す枚数（照り返しの平均） */
+const SLOW_KEEP = 64;
+/** 0〜1 の、むらの少ない並び（Halton 列）。毎フレームのずらしに使う */
+function halton(i: number, b: number): number {
+  let f = 1, r = 0;
+  for (let n = i; n > 0; n = Math.floor(n / b)) { f /= b; r += f * (n % b); }
+  return r;
+}
+/** 窓越しに見える雲を小さい画像で求めるときの縮め方（縦横 1/n）。perf.cloudRes（画面の縦横の何倍か）から決める */
+export function cloudDiv(pf: PerfSettings): number {
+  const r = pf.cloudRes ?? 0.5;
+  return 1 / Math.min(1, Math.max(0.25, Number.isFinite(r) ? r : 0.5));
+}
 
-export function shapeVariant(src: string, on: boolean, shell = false, cloud: CloudMethod = 'flat'): string {
-  return src.replace(/^[ \t]*\/\/ #(shapes|noshapes|shell|noshell|cloudany|cloudlit|cloudvol)\n([\s\S]*?)^[ \t]*\/\/ #end\n/gm, (_m, kind: string, body: string) => {
+export function shapeVariant(src: string, on: boolean, shell = false, cloud: CloudMethod = 'flat', band = false): string {
+  return src.replace(/^[ \t]*\/\/ #(shapes|noshapes|shell|noshell|band|noband|cloudany|cloudlit|cloudvol)\n([\s\S]*?)^[ \t]*\/\/ #end\n/gm, (_m, kind: string, body: string) => {
     // 窓越しに見える空の雲の描き方：選んだものだけ入れる（「// #cloudlit」など。volume と volumeMS は同じコード）
     if (kind === 'cloudany') return cloud !== 'flat' ? body : '';
+    // 窓の帯のある部屋（src/room/step-band.ts）か、ほかの部屋かで、ガラスかを調べる式を入れ替える。
+    // 両方を 1 つのシェーダーに入れると、Mac（WebGL2）でシェーダーの組み立てが 100 秒を超えて GPU が止まるため（いつもの部屋も止まる）
+    if (kind === 'band' || kind === 'noband') return (kind === 'band') === band ? body : '';
     if (kind.startsWith('cloud')) return kind === (cloud === 'lit' ? 'cloudlit' : cloud === 'relief' || cloud.startsWith('volume') ? 'cloudvol' : '') ? body : '';
     const v = kind.endsWith('shapes') ? on : shell;
     return (kind.startsWith('no') ? !v : v) ? body : '';
@@ -184,6 +200,10 @@ export class RoomCore {
   shapes = false;
   /** 曲面の部屋か（シェーダーに曲面の部屋の計算（「// #shell」〜「// #end」）を入れるか。setMesh で決まる） */
   shell = false;
+  /** 窓の帯のある部屋か（シェーダーに窓の帯の判定（「// #band」〜「// #end」）を入れるか。setMesh で決まる） */
+  band = false;
+  /** 窓の帯の形（窓枠の穴を切り替えるため。setMesh で決まる） */
+  private bandShape: { zOpen: number; y0: number; y1: number; frame: { z: number; y0: number; y1: number } } | null = null;
   /** 窓越しに見える空の雲の描き方（シェーダーに入れる描き方のコード。描く道具を作る前に決める。変えたら部屋を作り直す） */
   cloudMethod: CloudMethod = 'flat';
   /** プリズムが回る角度の進み（ラジアン） */
@@ -196,6 +216,9 @@ export class RoomCore {
   private shimPhase = 0;
   private curtainPhase = 0;
   private swayPhase = 0;
+  /** STEP の床のくぼみ（x0, x1, z0, z1）。窓の帯のある部屋（bandPit）では、くぼみを式で描くので、浅い床に切り替えられる */
+  private pitRect: [number, number, number, number] | null = null;
+  private bandPit = false;
   /** 窓の外の海の波のスペクトル（FFT の海。風速・向き・高さが変わったときだけ作り直す。version が変わったら GPU に送り直す） */
   ocean: { spectrum: OceanSpectrum; version: number; key: string } | null = null;
   /** 海面を作る時刻（秒、実際の時間） */
@@ -220,7 +243,12 @@ export class RoomCore {
     uSubN: { value: 4 },     // 1 画素を何点に分けて計算するか（4 か 1）
     uSunPts: { value: 12 },  // 直射日光を確かめる太陽の円盤の点の数
     uViewProj: { value: new THREE.Matrix4() },
+    // I：光のカーテンの筋を求めるときの、毎フレームのずらし（小さい画像の画素の中の位置 x・y、視線の上の点の並び）と、前のフレームを残す割合（0 = 混ぜない）
+    uCurtJit: { value: new THREE.Vector4() },
   };
+  /** 光のカーテンの筋の、毎フレームのずらしの番号と、前のフレームの時刻（筋を前のフレームと混ぜる割合を、経過時間から決める） */
+  private curtFrame = 0;
+  private curtAt = 0;
   /** 光の揺らぎを使うか（段階 1・2） */
   readonly causOn = { value: 0 };
   /** 今使う面の画像（描き方の側が、key が変わったら GPU に送り直す） */
@@ -278,6 +306,7 @@ export class RoomCore {
     this.shared = {
       uRes: { value: new THREE.Vector2(1, 1) },
       uProjInv: { value: new THREE.Matrix4() },
+      uTri: { value: new THREE.Vector4() },                        // kiosk の tri の 3 台のカメラ：x = 1 で使う、y = となりの面とのカメラの向きの差（ラジアン。WebGPU だけ）
       uCamWorld: { value: new THREE.Matrix4() },
       uCamPos: { value: new THREE.Vector3() },
       uRoomMin: { value: new THREE.Vector3(-W / 2, 0, -D) },
@@ -352,7 +381,7 @@ export class RoomCore {
       uCurtTop: { value: new THREE.Vector4(3, 0.35, 0, 1) },            // I：真上の光の上端の高さ・左右の揺れ幅・揺れの進み・形
       uCloudGroup: { value: new THREE.Vector2(0.5, 0.5) },          // 雲の群れ方：まだら・かたまり（0〜1）
       uCloudPerf: { value: new THREE.Vector3() },                   // 雲を軽くする切り替え（1 = オン）：半分の解像度で求める・簡単な立体の回数を減らす・使わない群れ方を飛ばす
-      uCloudDiv: { value: CLOUD_DIV },                              // 雲を半分の解像度で求めるときの画像の縮め方（縦横 1/n）
+      uCloudDiv: { value: 2 },                                      // 雲を小さい解像度で求めるときの画像の縮め方（縦横 1/n）
       uCirrusW: { value: 0.5 },                                      // 高い所の筋雲の筋の太さ（0 = 細い・1 = 太い）
       uCloudMode: { value: 0 },                                      // 窓越しに見える空の雲の描き方（0 = 2D、1 = 光のふり、2 = 粒、3 = ボリューム、4 = ボリューム＋多重散乱）
       uCloudVol: { value: new THREE.Vector4(800, 24, 0.5, 0.5) },      // 雲の層の厚さ（m）・ボリュームの歩数・細かい模様の強さ・高い所の筋雲の濃さ
@@ -403,6 +432,7 @@ export class RoomCore {
       uCurtLook: { value: new THREE.Vector4() },                   // I：空気の中の筋の濃さ・前に散る度合い（g）・カーテンの外の日差し・形の変化の進み
       uCurtSrc: { value: new THREE.Vector4(0, 1, 1, 0) },            // I：光の出どころ（0 = 日差し、1 = 真上の別の光）・すり抜けるか・すき間を伸ばす向きに垂直な向き
       uCurtE: { value: new THREE.Vector3() },                       // I：真上の光の明るさと色
+      uCross: { value: new THREE.Vector4() },                       // I：日差しと交わる所を強める（1 = する）・色の鮮やかさ・瞬く点の量・瞬きの時刻（秒）
       uCurtDiv: { value: CURTAIN_DIV },                            // I：光のカーテンの筋を求める画像の縮め方（縦横 1/n）
       uCurtFuse: { value: 0 },                                     // I：H と融合（0 = しない、1 = カーテン主体、2 = H 主体：面に影を出さない）
       uShimShape: { value: new THREE.Vector4(0.35, 0.06, 0.6, 0) }, // 網目の大きさ（m）・線の太さ・ゆがみ・形の変化の進み
@@ -426,6 +456,7 @@ export class RoomCore {
       uSpotLampOn: { value: 0 },
       uAmbL: { value: new THREE.Vector3() },
       uAmbRect: { value: new THREE.Vector4() },
+      uAmbPanelOn: { value: 0 },                                 // 全体照明の光る面そのものを描くか（0 = 描かない。照らす光は変わらない）
       // 灯台の光（夜）。帯は水平で、上から見て時計回りに回る
       uLhOn: { value: 0 },                                          // 点き具合（0 = 消えている）
       uLhPos: { value: new THREE.Vector3(0, 30, -2000) },           // 灯火の位置
@@ -442,6 +473,11 @@ export class RoomCore {
       // 式で描く丸み（src/room/step.ts の analyticShapes）。角の丸み（へこんだ円柱面）と窓枠（角の丸い四角の開口のある板）
       uFilletCount: { value: 0 },
       uFilletOpen: { value: 0 },                                 // 窓にする角の丸み（ビット：j 番目）
+      uBandF: { value: new THREE.Vector4() },                      // 窓の帯の窓枠の穴（ガラスの入る所）：手前の端 z・下の高さ・上の高さ
+      uSurfGain: { value: new THREE.Vector4(1, 1, 1, 1) },          // 反射する光の倍率：壁・床・天井の反射率、日だまり（直射日光）
+      uLightGain: { value: new THREE.Vector4(1, 1, 1, 0) },         // 反射する光の倍率：照り返し、水面の映り込み、水を通して見える底
+      uBandR: { value: new THREE.Vector4() },                      // 窓の帯の手前の端の角の丸み：上の角の半径・下の角の半径
+      uBand: { value: new THREE.Vector4() },                       // 窓の帯：（使わない）・手前の端 z・下の高さ・上の高さ（src/room/step-band.ts）
       uFilletC: { value: Array.from({ length: MAX_FILLETS }, () => new THREE.Vector3()) }, // 円柱の軸の上の点
       uFilletR: { value: Array.from({ length: MAX_FILLETS }, () => new THREE.Vector3()) }, // 半径・軸の向きの範囲（始まり・終わり）
       uFilletS: { value: Array.from({ length: MAX_FILLETS }, () => new THREE.Vector3()) }, // 軸の番号・丸みのある側（軸でない 2 つの軸が + の側なら 1 と 2 を足す）・面の向きの番号
@@ -499,8 +535,9 @@ export class RoomCore {
       return c.every((q) => Math.abs(q[k]! - planes[p.face]!) < 1e-6);
     };
     const prims = (mesh?.prims ?? []).filter((p) => !onBox(p)).slice(0, MAX_ROOM_PRIMS);
-    const pr = mesh?.pitRect;
-    s.uPoolRect.value.set(...(pr ?? [-1e4, 1e4, -1e4, 1e4]));
+    this.pitRect = mesh?.pitRect ?? null;
+    this.bandPit = !!mesh?.band && !!mesh.pitRect;
+    s.uPoolRect.value.set(...(this.pitRect ?? [-1e4, 1e4, -1e4, 1e4]));
     s.uPrimCount.value = prims.length;
     const fillets = mesh?.fillets ?? [];
     s.uFilletCount.value = fillets.length;
@@ -518,6 +555,16 @@ export class RoomCore {
       s.uFilletB.value[i]!.set(0, 0, 0).setComponent(b!, f.side[0]);
       s.uFilletD.value[i]!.set(0, 0, 0).setComponent(d!, f.side[1]);
     });
+    // 窓の帯（横と奥の後ろ側の、床から天井までのガラス）
+    const band = mesh?.band;
+    this.band = !!band;
+    s.uBand.value.set(0, band?.zOpen ?? 0, band?.y0 ?? 0, band?.y1 ?? 0);
+    s.uBandR.value.set(band?.rTop ?? 0, band?.rBot ?? 0, 0, 0);
+    s.uBandF.value.set(band?.frame.z ?? 0, band?.frame.y0 ?? 0, band?.frame.y1 ?? 0, 0);
+    this.bandShape = band ?? null;
+    // 窓の帯のある部屋は、帯と天井の窓だけを開ける（壁の窓は開けない。帯の外の壁に穴があいてしまうため）。
+    // 天井の窓（パネルの「天井の窓」）は使える：「天井いっぱい」で天井を外す
+    if (band && s.uWinFace.value !== WINDOW_FACE.ceiling) s.uWinFace.value = -1;
     const fr = mesh?.frame;
     s.uFrameOn.value = fr ? 1 : 0;
     if (fr) {
@@ -956,6 +1003,8 @@ export class RoomCore {
     const topM = cu.topM ?? 0;
     s.uCurtTop.value.set(topM > 0 ? s.uRoomMin.value.y + topM : s.uRoomMax.value.y, Math.max(0, cu.swayM ?? 0.35), this.swayPhase, (cu.aboveShape ?? 'shimmer') === 'shimmer' ? 1 : 0);
     s.uCurtE.value.copy(linear(hexToRgb(cu.aboveColor))).multiplyScalar(above ? SUN_SCALE * Math.max(0, cu.aboveStrength) : 0);
+    // 日差しと交わる所を強める（真上の光のときだけ。日差しのカーテンは日差しそのものなので、交わる所がない）
+    s.uCross.value.set(pz.on && cu.on && above && cu.crossOn ? 1 : 0, Math.min(1, Math.max(0, cu.crossColor ?? 0.6)), Math.min(1, Math.max(0, cu.crossSparkle ?? 0.5)), now % 1000);
     s.uPrismFadeM.value = PRISM_EDGE_FADE_M;
     s.uCloudOn.value = cloudsOn ? 1 : 0;
     s.uCloudShadow.value = cloudsOn && settings.cloudShadow ? 1 : 0;
@@ -968,6 +1017,7 @@ export class RoomCore {
     s.uCirrusW.value = Math.min(1, Math.max(0, settings.cloudCirrusWidth ?? 0.5));
     const pf = settings.perf;
     s.uCloudPerf.value.set(pf.cloudHalf ? 1 : 0, pf.cloudFewSteps ? 1 : 0, pf.cloudGroupSkip ? 1 : 0);
+    s.uCloudDiv.value = cloudDiv(pf);
     s.uCloudMode.value = Math.max(0, CLOUD_METHODS.indexOf(settings.cloudMethod ?? 'flat'));
     s.uCloudVol.value.set(Math.max(50, settings.cloudThickM ?? 800), Math.min(64, Math.max(4, Math.round(settings.cloudSteps ?? 24))), Math.min(1, Math.max(0, settings.cloudDetail ?? 0.5)), Math.min(1, Math.max(0, settings.cloudCirrus ?? 0.5)));
     s.uGlintCloud.value = settings.glintCloud ? settings.glintCloudK : 0;
@@ -1009,6 +1059,10 @@ export class RoomCore {
     const { widthM: W, depthM: D } = this.room;
     const m = Math.min(Math.max(0, amb.marginM), Math.min(W, D) / 2 - 0.05);
     s.uAmbRect.value.set(-W / 2 + m, W / 2 - m, -D + m, -m);
+    s.uAmbPanelOn.value = amb.showPanel ? 1 : 0;
+    const lg = { ...LIGHT_GAIN_DEFAULT, ...settings.lightGain };
+    s.uSurfGain.value.set(lg.wall, lg.floor, lg.ceiling, lg.sun);
+    s.uLightGain.value.set(lg.bounce, lg.waterReflect, lg.waterBottom, 0);
     if (ambOn) s.uAmbL.value.copy(spotColor({ colorMode: 'kelvin', kelvin: amb.kelvin, color: '#ffffff' } as SpotLight)).multiplyScalar(SPOT_SCALE * AMBIENT_SCALE * amb.strength * spotW);
     else s.uAmbL.value.set(0, 0, 0);
     this.spotOn = n > 0 || ambOn ? spotW : 0;
@@ -1020,7 +1074,7 @@ export class RoomCore {
     this.lhAngle = (this.lhAngle + (dt * 2 * Math.PI) / Math.max(1, lh.periodS)) % (2 * Math.PI);
     const off = (lh.offsetDeg * Math.PI) / 180;
     const lhDist = Math.max(50, lh.distanceM);
-    const lhPos = new THREE.Vector3(lhDist * Math.sin(off), effectiveSeaLevel(settings) + Math.max(1, lh.heightM), -this.room.depthM - lhDist * Math.cos(off));
+    const lhPos = new THREE.Vector3(lhDist * Math.sin(off), effectiveSeaLevel(settings, this.band) + Math.max(1, lh.heightM), -this.room.depthM - lhDist * Math.cos(off));
     const lhHalf = (Math.min(60, Math.max(0.5, lh.beamDeg)) * Math.PI) / 360;
     s.uLhOn.value = lhW;
     s.uLhPos.value.copy(lhPos);
@@ -1043,7 +1097,7 @@ export class RoomCore {
       sp.mode, sp.kind, JSON.stringify(sp.ambient), sp.count, JSON.stringify(sp.lights.slice(0, sp.count)),
       lh.mode, lh.distanceM, lh.offsetDeg, lh.heightM, lh.beams, lh.beamDeg, lh.strength, lh.color,
       moon.on, moon.strength, moon.skyStrength, moon.color, moon.azimuthDeg, moon.altitudeDeg, moon.mode, real ? Math.round(phaseK * 100) : 0, preview, JSON.stringify(moon.skyCurve), JSON.stringify(moon.lightCurve), moon.seaRoadAltDeg, moon.seaRoadOffsetDeg, JSON.stringify(settings.glass), JSON.stringify(settings.glassSpecs), JSON.stringify(settings.openings), JSON.stringify(settings.textures), JSON.stringify(settings.partTextures?.[settings.roomModel] ?? null), this.textures.key,
-      settings.bounces, settings.seaView, settings.seaRipples, settings.pool, settings.poolReflect, settings.waveAmp, settings.poolDepthM, settings.seaLevelM, settings.perf.spp, settings.poolSea, settings.poolSeaReachM, this.winRect.toArray(),
+      settings.bounces, settings.seaView, settings.seaRipples, settings.pool, settings.poolReflect, settings.waveAmp, settings.poolDepthM, settings.bandFrame, JSON.stringify(settings.lightGain ?? null), settings.skyGradient, settings.poolFloor, settings.seaLevelM, settings.perf.spp, settings.poolSea, settings.poolSeaReachM, this.winRect.toArray(),
       cloudsOn, settings.cloudShadow, settings.glintCloud, settings.glintCloudK, settings.cloudSizeM, settings.cloudHeightM,
       settings.screenArea, !!screen, screen?.def.id, settings.screenGain,
     ].join();
@@ -1053,20 +1107,23 @@ export class RoomCore {
       this.lastProj.copy(camera.projectionMatrix);
       this.refKey = key;
     }
-    // 太陽が 0.06° 動いたら、直近 16 枚ぶんの重みまで下げて新しい太陽に追従させる（照り返しはなだらかなので少し遅れても目立たない）
-    if (sunDir.angleTo(this.refSun) > 1e-3) {
-      this.samples = Math.min(this.samples, 16);
+    // 太陽（夜は月）が 0.06° 動いたら、直近の枚数ぶんの重みまで下げて新しい向きに追従させる（照り返しはなだらかなので少し遅れても目立たない）。
+    // 時刻とともに少しずつ動くとき（0.6° 未満）は 64 枚まで残す。16 枚まで減らすと、約 10 秒ごとに照り返しのざらつきが増えて、壁がちらついて見える
+    const sunMoved = sunDir.angleTo(this.refSun);
+    if (sunMoved > 1e-3) {
+      this.samples = Math.min(this.samples, sunMoved < 0.01 ? SLOW_KEEP : 16);
       this.refSun.copy(sunDir);
     }
     // 日差し・空の色が変わったとき（パネルの「日差しと空の色」、または時刻とともに）も、同じように追従させる
     const colorKey = [...input.lightColor, ...input.sky.top, ...input.sky.bottom];
-    if (colorKey.some((v, i) => Math.abs(v - (this.refColor[i] ?? -1)) > 0.004)) {
-      this.samples = Math.min(this.samples, 16);
+    const colorMoved = Math.max(...colorKey.map((v, i) => Math.abs(v - (this.refColor[i] ?? -1))));
+    if (colorMoved > 0.004) {
+      this.samples = Math.min(this.samples, colorMoved < 0.04 ? SLOW_KEEP : 16);
       this.refColor = colorKey;
     }
     // 夕方にスポットライト・月明かりが少しずつ明るくなる間も、同じように追従させる
     if (Math.abs(spotW - this.refSpot) > 0.01 || Math.abs(moonW - this.refMoon) > 0.01) {
-      this.samples = Math.min(this.samples, 16);
+      this.samples = Math.min(this.samples, Math.max(Math.abs(spotW - this.refSpot), Math.abs(moonW - this.refMoon)) < 0.1 ? SLOW_KEEP : 16);
       this.refSpot = spotW;
       this.refMoon = moonW;
     }
@@ -1095,10 +1152,18 @@ export class RoomCore {
     s.uWaveAmp.value = settings.waveAmp;
     // 窓の組み合わせ：1 つ目の窓（左 > 右）と天井の窓（2 つ目）で表せない壁の窓は、面ぜんたいを開ける（右の壁、天井だけ＋右 など）
     const op = settings.openings;
-    s.uOpenMask.value = (op.right && windowSide !== 'right' ? 1 : 0) + (op.left && windowSide !== 'left' && windowSide !== 'ceiling-left' ? 2 : 0);
+    const banded = this.band; // 窓の帯のある部屋は、壁いっぱいの窓・R の部分の穴も使わない（帯と天井の窓と、手前の口だけ）
+    // 窓枠を描かないときは、窓枠の穴を開口いっぱいにする（開口の端までガラス、またはガラスのない開口）
+    const bs = this.bandShape;
+    if (bs) {
+      const f = settings.bandFrame === false ? { z: bs.zOpen, y0: bs.y0, y1: bs.y1 } : bs.frame;
+      s.uBandF.value.set(f.z, f.y0, f.y1, 0);
+    }
+    // 窓の帯のある部屋は、手前の面（z = 0、部屋の口）を開ける。STEP では手前は壁のない口なので、ここを壁にすると、うしろから来る日差しをさえぎる
+    s.uOpenMask.value = banded ? 16 : (op.right && windowSide !== 'right' ? 1 : 0) + (op.left && windowSide !== 'left' && windowSide !== 'ceiling-left' ? 2 : 0) + (op.back ? 32 : 0);
     // R の部分（式で描く角の丸み）：となりの面が窓かどうかで、穴にする（天窓は天井の一部なので、天井いっぱいのときだけ窓として数える）
-    const openFace = [op.right, op.left, op.top === 'full', false, false, false];
-    s.uFilletOpen.value = this.filletFaces.reduce((m, [a, b], j) => {
+    const openFace = [op.right, op.left, op.top === 'full', false, false, !!op.back];
+    s.uFilletOpen.value = banded ? 0 : this.filletFaces.reduce((m, [a, b], j) => {
       const n = (openFace[a] ? 1 : 0) + (openFace[b] ? 1 : 0);
       const open = op.rounds === 'all' || (op.rounds === 'either' && n >= 1) || (op.rounds === 'both' && n === 2);
       return m + (open ? 1 << j : 0);
@@ -1117,9 +1182,18 @@ export class RoomCore {
       s.uGlassWaveA.value[i]!.set(GLASS_SURFACES.indexOf(gs.surface), Math.max(0.01, gs.scaleM), Math.max(0, gs.depthMM) / 1000);
       s.uGlassWaveB.value[i]!.set(gs.prism ? Math.max(0, gs.prismStrength) : 0, glassFocus(gs), 0);
     }
+    // 窓の帯はひと続きのガラスなので、横の壁の所も「奥」のガラスの仕様にする（ガラスのあり・なしも「奥」で決める。シェーダーの isGlass）
+    if (banded) {
+      const b = GLASS_FACE_INDEX.back;
+      for (const i of [GLASS_FACE_INDEX.right, GLASS_FACE_INDEX.left]) {
+        s.uGlassTintF.value[i]!.copy(s.uGlassTintF.value[b]!);
+        s.uGlassWaveA.value[i]!.copy(s.uGlassWaveA.value[b]!);
+        s.uGlassWaveB.value[i]!.copy(s.uGlassWaveB.value[b]!);
+      }
+    }
     this.updateTextures(settings);
-    s.uSeaOn.value = settings.seaView && (windowSide !== 'ceiling' || glassWall || s.uOpenMask.value > 0) ? 1 : 0;
-    s.uSeaY.value = effectiveSeaLevel(settings);
+    s.uSeaOn.value = settings.seaView && (windowSide !== 'ceiling' || glassWall || s.uOpenMask.value > 0 || this.band) ? 1 : 0;
+    s.uSeaY.value = effectiveSeaLevel(settings, this.band);
     s.uSeaBody.value.set(0.12, 0.35, 0.42).multiplyScalar(skyL * 0.25);
     s.uSeaLook.value.set(Math.max(1e-4, settings.seaRoughness), Math.max(0, settings.seaScatter));
     s.uSeaHaze.value = Math.max(50, settings.seaHazeM);
@@ -1140,8 +1214,13 @@ export class RoomCore {
     s.uPixAngle.value = 2 / (Math.max(1e-3, camera.projectionMatrix.elements[5]) * Math.max(1, this.shared.uRes.value.y));
     s.uPoolOn.value = settings.pool ? 1 : 0;
     s.uPoolDepth.value = settings.poolDepthM;
+    // 窓の帯のある部屋で床を「浅い水盤」にしたら、くぼみをなくし、床いっぱいを同じ深さの水盤にする（R の部屋などと同じ）
+    if (this.bandPit) {
+      const r = settings.poolFloor === 'flat' || !this.pitRect ? null : this.pitRect;
+      if (r) s.uPoolRect.value.set(r[0], r[1], r[2], r[3]); else s.uPoolRect.value.set(-1e4, 1e4, -1e4, 1e4);
+    }
     // 水盤を海とつなぐ：つながる面（ガラスの壁）がなければ、つながない
-    s.uPoolSeaMask.value = poolSeaMask(settings);
+    s.uPoolSeaMask.value = poolSeaMask(settings, this.band);
     this.updateObjects(settings, now);
     s.uPoolSea.value = s.uPoolSeaMask.value ? (settings.poolSea === 'open' ? 2 : 1) : 0;
     s.uPoolSeaReach.value = Math.max(0.1, settings.poolSeaReachM);
@@ -1160,6 +1239,9 @@ export class RoomCore {
     s.uSeaSplit.value = settings.seaCompare && s.uOceanOn.value ? 1 : 0;
     s.uSkyTop.value.copy(top);
     s.uSkyBottom.value.copy(bottom);
+    // 空のグラデーションをオフにしたら、上と地平線の近くを同じ色（半分ずつ混ぜた色）にする。部屋を照らす空の光の量はほぼ変わらない
+    const flat = settings.skyGradient === false;
+    if (flat) { s.uSkyTop.value.lerp(s.uSkyBottom.value, 0.5); s.uSkyBottom.value.copy(s.uSkyTop.value); }
     // 空の見え方が「選んだ色のまま」なら、見える空だけ、露出と仕上げ（ACES）を通した後に選んだ色になる明るさにする。
     // 太陽の高度による明るさ（skyBrightness）と夜空（月）は使わない（高度ごとの色の表が、明るさも決める）
     if (settings.skyLook === 'picked') {
@@ -1170,9 +1252,10 @@ export class RoomCore {
       };
       s.uViewSkyTop.value.copy(view(input.sky.top));
       s.uViewSkyBottom.value.copy(view(input.sky.bottom));
+      if (flat) { s.uViewSkyTop.value.lerp(s.uViewSkyBottom.value, 0.5); s.uViewSkyBottom.value.copy(s.uViewSkyTop.value); }
     } else {
-      s.uViewSkyTop.value.copy(top);
-      s.uViewSkyBottom.value.copy(bottom);
+      s.uViewSkyTop.value.copy(s.uSkyTop.value);
+      s.uViewSkyBottom.value.copy(s.uSkyBottom.value);
     }
     s.uGround.value.copy(ground);
     s.uProjInv.value.copy(camera.projectionMatrixInverse);
@@ -1185,6 +1268,13 @@ export class RoomCore {
     const trace = !perf.traceHalf || this.samples === 0 || this.frameNo % 2 === 0;
     this.trace.uBounces.value = Math.round(settings.bounces);
     this.trace.uFrame.value = this.frameNo++ % 1_000_000;
+    // 光のカーテンの筋：毎フレーム、小さい画像の画素の中で拾う位置と、視線の上の点の並びをずらし、前のフレームと混ぜる（ざらつきを平均して消す）。
+    // 混ぜる割合は経過時間で決める（約 0.2 秒でなじむ。フレームの速さによらない）。視点などが変わって照り返しを最初からやり直すときは混ぜない
+    const curtNow = performance.now();
+    const curtDt = Math.min(0.5, Math.max(0, (curtNow - this.curtAt) / 1000));
+    this.curtAt = curtNow;
+    const cf = this.curtFrame++ % 4096;
+    this.display.uCurtJit.value.set(halton(cf + 1, 2) - 0.5, halton(cf + 1, 3) - 0.5, (cf * 0.618034) % 1, this.samples === 0 ? 0 : Math.exp(-curtDt / CURT_BLEND_S));
     if (trace) {
       this.trace.uBlend.value = 1 / (this.samples + 1);
       this.samples = Math.min(this.samples + 1, 100_000);
@@ -1280,7 +1370,7 @@ export class RoomCore {
       if (settings.poolReflect) for (const target of [0, 1, 2, 4, 5]) passes.push({ grid: 'pool', source: 0, mode: 0, target, o, u, v, y: 0 });
       passes.push({ grid: 'pool', source: 0, mode: 1, target: 6, o, u, v, y: 0 });
     }
-    const seaY = effectiveSeaLevel(settings);
+    const seaY = effectiveSeaLevel(settings, this.band);
     const patch = sunOn && settings.seaRipples ? this.seaPatch(sunDir, seaY) : null;
     if (patch) {
       for (const target of [0, 1, 2, 4, 5]) passes.push({ grid: 'sea', source: 1, mode: 0, target, ...patch, y: seaY });

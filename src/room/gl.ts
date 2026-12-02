@@ -1,9 +1,11 @@
 // room モードを WebGL2（three.js）で描く。シェーダーは GLSL。
 // 同じ計算の WebGPU 版は src/room/gpu.ts（WGSL）。どちらも src/room/core.ts が決めた値で描く
+import { GpuTimer } from '../gpu-timer.ts';
+import { EmptyTargetCache, ROOM_PASSES, type RoomPerfReport } from './perf.ts';
 import * as THREE from 'three';
 import { GLSL_SIMPLEX3, glPass } from '../scenes/shader.ts';
 import type { SceneInstance } from '../scenes/types.ts';
-import { CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type RoomCore, type RoomFrame, CURTAIN_DIV, CLOUD_DIV, shapeVariant } from './core.ts';
+import { CAUSTIC_FACES, CAUSTIC_SIZE, FLOOR_ALBEDO, POOL_ALBEDO, SCREEN_ALBEDO, SCREEN_IMAGE, WALL_ALBEDO, type RoomCore, type RoomFrame, CURTAIN_DIV, shapeVariant } from './core.ts';
 import { MAX_BLOBS, MAX_PRISMS, MAX_SHIM_COLORS, MAX_SHIM_PALETTE, MAX_SPOTS, MAX_TEX_PARTS, TEX_SURFACES, type RoomScreenImage } from './model.ts';
 import { MAX_FILLETS, MAX_ROOM_PRIMS } from './step.ts';
 import { MAX_SHELL_COLUMNS, MAX_SHELL_HOLES } from './step-shell.ts';
@@ -89,7 +91,7 @@ uniform float uCloudAmount, uCloudContrast, uCloudOpacity;
 uniform vec2 uCloudGroup;    // 雲の群れ方：まだら（雲の多い所・晴れ間の多い所）・かたまり（1 つずつ分かれた塊）（0〜1）
 uniform float uCirrusW;      // 高い所の筋雲の筋の太さ（0 = 細い・1 = 太い）
 uniform vec3 uCloudPerf;    // 雲を軽くする切り替え：x = 半分の解像度で求める、y = 簡単な立体の回数を減らす、z = 使わない群れ方を飛ばす
-uniform float uCloudDiv;    // 雲を半分の解像度で求める画像の縮め方（縦横 1/n）
+uniform float uCloudDiv;    // 雲を小さい解像度で求める画像の縮め方（縦横 1/n）
 uniform float uCloudMode;    // 窓越しに見える空の雲の描き方（0 = 2D、1 = 光のふり、2 = 粒、3 = ボリューム、4 = ボリューム＋多重散乱）
 uniform vec4 uCloudVol;      // 雲の層の厚さ（m）・ボリュームの歩数・細かい模様の強さ
 uniform float uGlintCloud;   // 海・水盤に映るきらめきを雲で弱める度合い（0 で弱めない）
@@ -127,6 +129,8 @@ uniform vec4 uCurtLook;      // I：空気の中の筋の濃さ・前に散る�
 uniform float uCurtFuse;     // I：H と融合（0 = しない、1 = カーテン主体、2 = H 主体：面に影を出さない）
 uniform vec4 uCurtSrc;       // I：光の出どころ（x：0 = 日差し（太陽・月）、1 = 真上の別の光）・y：真上の光が天井・壁をすり抜ける（1）か窓・ガラスを通る所だけ（0）・zw：真上の光のときの、すき間を伸ばす向きに垂直な向き
 uniform vec3 uCurtE;         // I：真上の光の明るさと色
+uniform vec4 uCross;         // I：日差しと交わる所を強める（1 = する）・色の鮮やかさ・瞬く点の量・瞬きの時刻（秒）
+uniform float uCurtDiv;      // I：光のカーテンの筋を求める画像の縮め方（縦横 1/n）
 uniform vec4 uCurtTop;       // I：真上の光のとき、カーテンの上端の高さ（部屋の座標）・左右の揺れ幅（m）・揺れの進み・形（0 = 細長いすき間、1 = H の網目に沿う）
 uniform vec4 uShimShape;     // H：網目の大きさ（m）・線の太さ・ゆがみ・形の変化の進み
 uniform vec4 uShimLook;      // H：線のない所の明るさ・線の明るさ・虹のずれ・膜の虹色の濃さ
@@ -162,6 +166,7 @@ uniform float uSpotR;                // 器具の大きさ（球の半径）
 uniform float uSpotLampOn;           // 器具を描くか（0 = 描かない。照らす光は変わらない）
 uniform vec3 uAmbL;                  // 全体照明：天井の光る面の明るさ（放射輝度。0 = 消えている）
 uniform vec4 uAmbRect;               // 全体照明：光る面の範囲（x0, x1, z0, z1。高さは天井）
+uniform float uAmbPanelOn;           // 全体照明：光る面そのものを描くか（0 = 描かない。照らす光は変わらない）
 uniform float uLhOn;                 // 灯台の光：点き具合（0 = 消えている）
 uniform vec3 uLhPos;                 // 灯火の位置
 uniform vec4 uLhAxis;                // 帯の向き（ラジアン）・帯の本数・広がりの半分の tan・明るさの広がり（ガウスの幅、ラジアン）
@@ -180,6 +185,11 @@ uniform vec3 uPrimBoxMin, uPrimBoxMax; // 面をまとめて囲む直方体
 const int MAX_FILLETS = ${MAX_FILLETS};
 uniform float uFilletCount;
 uniform float uFilletOpen; // 窓にする角の丸み（ビット：j 番目）
+uniform vec4 uBandF;       // 窓の帯の窓枠の穴（ガラスの入る所）：手前の端 z・下の高さ・上の高さ
+uniform vec4 uSurfGain;    // 反射する光の倍率：壁・床・天井の反射率、日だまり（直射日光）
+uniform vec4 uLightGain;   // 反射する光の倍率：照り返し、水面の映り込み、水を通して見える底
+uniform vec4 uBandR;       // 窓の帯の手前の端の角の丸み：上の角の半径・下の角の半径
+uniform vec4 uBand;        // 窓の帯：（使わない）・手前の端 z・下の高さ・上の高さ（src/room/step-band.ts）
 uniform vec3 uFilletC[MAX_FILLETS]; // 円柱の軸の上の点
 uniform vec3 uFilletR[MAX_FILLETS]; // 半径・軸の向きの範囲
 uniform vec3 uFilletS[MAX_FILLETS]; // 軸の番号・丸みのある側・面の向きの番号
@@ -229,8 +239,10 @@ float poolSeaInflow(vec2 p) {
   if (uPoolSea < 1.5) return 0.0;
   int m = int(uPoolSeaMask + 0.5);
   float dm = 1e9;
-  if ((m & 1) != 0) dm = min(dm, uRoomMax.x - p.x);
-  if ((m & 2) != 0) dm = min(dm, p.x - uRoomMin.x);
+  // 窓の帯の部屋（64）：横は帯の手前の端（z = uBand.y）より奥だけがつながる（src/room/gpu.ts と同じ）
+  float dz = (m & 64) != 0 ? max(p.y - uBand.y, 0.0) : 0.0;
+  if ((m & 1) != 0) dm = min(dm, length(vec2(uRoomMax.x - p.x, dz)));
+  if ((m & 2) != 0) dm = min(dm, length(vec2(p.x - uRoomMin.x, dz)));
   if ((m & 16) != 0) dm = min(dm, uRoomMax.z - p.y);
   if ((m & 32) != 0) dm = min(dm, p.y - uRoomMin.z);
   return exp(-max(dm, 0.0) / uPoolSeaReach);
@@ -267,8 +279,11 @@ float poolSeaWall(vec3 o, vec3 d, out int face) {
   float r = 1e9;
   face = -1;
   if (uPoolSea < 0.5) return r;
-  if ((m & 1) != 0 && d.x > 1e-6) { float t = (uRoomMax.x - o.x) / d.x; if (t < r) { r = t; face = 0; } }
-  if ((m & 2) != 0 && d.x < -1e-6) { float t = (uRoomMin.x - o.x) / d.x; if (t < r) { r = t; face = 1; } }
+  // 窓の帯の部屋（64）：横は帯の手前の端より奥で抜けるときだけ。ガラスの色は帯（奥）のもの（src/room/gpu.ts と同じ）
+  bool bd = (m & 64) != 0;
+  float bz = bd ? uBand.y : 1e9;
+  if ((m & 1) != 0 && d.x > 1e-6) { float t = (uRoomMax.x - o.x) / d.x; if (t < r && o.z + d.z * t < bz) { r = t; face = bd ? 5 : 0; } }
+  if ((m & 2) != 0 && d.x < -1e-6) { float t = (uRoomMin.x - o.x) / d.x; if (t < r && o.z + d.z * t < bz) { r = t; face = bd ? 5 : 1; } }
   if ((m & 16) != 0 && d.z > 1e-6) { float t = (uRoomMax.z - o.z) / d.z; if (t < r) { r = t; face = 4; } }
   if ((m & 32) != 0 && d.z < -1e-6) { float t = (uRoomMin.z - o.z) / d.z; if (t < r) { r = t; face = 5; } }
   return r;
@@ -872,18 +887,43 @@ bool inWindow2(int face, vec3 p) {
 // 壁いっぱいの窓（1 つ目・2 つ目の窓のほかに開ける面）
 // R の部分（式で描く角の丸み 1024 + 8j + 向き）を窓にするときも、穴として扱う
 bool isOpen(int face) { return face < 8 ? (int(uOpenMask + 0.5) & (1 << face)) != 0 : face >= 1024 && face < 1056 && (int(uFilletOpen + 0.5) & (1 << ((face - 1024) >> 3))) != 0; }
+// 窓の帯の中か：横・奥の壁と角の丸みのうち、手前の端より奥で、下と上の高さの間（床から天井までのガラス。窓枠の内側）
+// 手前の端の上下の角は丸める（上は半径 uBandR.x、下は uBandR.y。横の壁の面の中で、奥行きと高さの向きに）
+bool inBand(int face, vec3 p) {
+  bool wall = face == 0 || face == 1 || face == 5 || (face >= 1024 && face < 1056);
+  if (!wall || p.z >= uBand.y || p.y <= uBand.z || p.y >= uBand.w) return false;
+  float r = p.y > 0.5 * (uBand.z + uBand.w) ? uBandR.x : uBandR.y;
+  vec2 c = vec2(uBand.y - r, clamp(p.y, uBand.z + r, uBand.w - r));
+  return p.z <= c.x || distance(vec2(p.z, p.y), c) <= r;
+}
+// 窓の帯のうち、窓枠の穴の中（ガラスの入る所）
+bool inBandHole(int face, vec3 p) { return inBand(face, p) && p.z < uBandF.x && p.y > uBandF.y && p.y < uBandF.z; }
 bool isGlass(int face, vec3 p) {
   // #shell
   if (face >= 1088) return (int(uGlassMask + 0.5) & (1 << dirOf(face))) != 0 && shellOpen(face, p);
   // #end
+  // #band
+  // 窓の帯のある部屋：帯だけがガラス（パネルの窓・ガラスの壁は使わない）。
+  // 先頭で「帯なら true」と抜ける形にすると、Mac のシェーダーの組み立てが 100 秒を超えて GPU が止まるので、最後の式だけを差し替える
+  // 開口のうち、窓枠の穴の中がガラス（外は窓枠。albedoLod で窓枠の色にする）。帯はひと続きなので、パネルの「ガラスの壁」の「奥」で帯全体を切り替える
+  return (int(uGlassMask + 0.5) & 32) != 0 && inBandHole(face, p);
+  // #end
+  // #noband
   return face < 8 && (int(uGlassMask + 0.5) & (1 << face)) != 0 && !isOpen(face) && !inWindow1(face, p) && !inWindow2(face, p);
+  // #end
 }
 
 bool inWindow(int face, vec3 p) {
   // #shell
   if (face >= 1088) return shellOpen(face, p);
   // #end
+  // #band
+  // 窓の帯の窓枠の穴は、ガラスがあってもなくても外へ抜ける（ガラスを外すと、ガラスのない開口になる）
+  return inWindow1(face, p) || inWindow2(face, p) || isOpen(face) || inBandHole(face, p);
+  // #end
+  // #noband
   return inWindow1(face, p) || inWindow2(face, p) || isOpen(face) || isGlass(face, p);
+  // #end
 }
 // 光線が抜けた所が、窓の点を選ぶ方法で選ばれうる窓か（1 = 窓、2 = 2 つ目の窓、0 = ガラスの壁だけ：その向きは窓の点を選ぶ方法では選ばれない）
 int windowIndex(int face, vec3 p) { return inWindow2(face, p) ? 2 : (inWindow1(face, p) ? 1 : 0); }
@@ -892,12 +932,29 @@ int windowIndex(int face, vec3 p) { return inWindow2(face, p) ? 2 : (inWindow1(f
 // 表面の高さ h（ガラスの面の上の 2 次元の位置 q、m）を、向きと長さの違う正弦波の重ね合わせで表す（波打ち 6 本・うねり 3 本の長い波・リブ 1 本の縦の筋）。
 // 傾き g = ∇h と、曲がり具合 H = (hxx, hyy, hxy) を返す
 const vec3 GLASS_W[6] = vec3[6](vec3(0.3, 1.0, 0.0), vec3(1.4, 0.73, 1.7), vec3(2.5, 1.31, 3.1), vec3(3.6, 0.58, 4.4), vec3(4.7, 1.12, 0.9), vec3(5.6, 0.87, 2.6));
+// #band
+// 窓の帯のガラスの表面の模様は、帯に沿って測った長さで貼る（横の壁・奥の角の丸み・奥の壁で模様がつながる。面ごとの向きで貼ると境目で景色の映りが切れる）。
+// 奥の真ん中が 0 で、右へ +・左へ −。tu はその長さが増える向き。奥の角の丸みは 0 番目の丸み（左奥。右は左右対称）
+float bandArc(vec3 p, out vec3 tu) {
+  vec3 c = uFilletC[0];
+  float R = uFilletR[0].x, cx = abs(c.x), ax = abs(p.x), u;
+  if (p.z >= c.z) { u = cx + R * 1.5707963 + (p.z - c.z); tu = vec3(0.0, 0.0, 1.0); }
+  else if (ax <= cx) { u = ax; tu = vec3(1.0, 0.0, 0.0); }
+  else { float th = atan(ax - cx, c.z - p.z); u = cx + R * th; tu = vec3(cos(th), 0.0, sin(th)); }
+  if (p.x < 0.0) { u = -u; tu.z = -tu.z; }
+  return u;
+}
+vec2 glassUV(int f, vec3 p) { vec3 tu; return vec2(bandArc(p, tu), p.y); }
+void glassAxes(int f, vec3 p, out vec3 tu, out vec3 tv) { bandArc(p, tu); tv = vec3(0.0, 1.0, 0.0); }
+// #end
+// #noband
 vec2 glassUV(int f, vec3 p) { return f == 0 || f == 1 ? p.zy : (f == 2 ? p.xz : p.xy); }
-void glassAxes(int f, out vec3 tu, out vec3 tv) {
+void glassAxes(int f, vec3 p, out vec3 tu, out vec3 tv) {
   if (f == 0 || f == 1) { tu = vec3(0.0, 0.0, 1.0); tv = vec3(0.0, 1.0, 0.0); }
   else if (f == 2) { tu = vec3(1.0, 0.0, 0.0); tv = vec3(0.0, 0.0, 1.0); }
   else { tu = vec3(1.0, 0.0, 0.0); tv = vec3(0.0, 1.0, 0.0); }
 }
+// #end
 void glassWaves(int f, vec2 q, out vec2 g, out vec3 H) {
   g = vec2(0.0);
   H = vec3(0.0);
@@ -1013,7 +1070,17 @@ vec3 texAlbedo(int face, vec3 p, vec3 base, float lod) {
   return min(textureLod(uTexArr, vec3(uv, a.x), lod).rgb * uTexB[g].x, vec3(0.95));
 }
 
+vec3 albedoLod0(int face, vec3 p, float lod);
+// 面が光を返す割合（反射率）に、パネルの「壁・床・天井の明るさ」を掛ける
 vec3 albedoLod(int face, vec3 p, float lod) {
+  int d = face < 8 ? face : face & 7;
+  float k = d == 3 ? uSurfGain.y : d == 2 ? uSurfGain.z : uSurfGain.x;
+  return min(albedoLod0(face, p, lod) * k, vec3(0.95));
+}
+vec3 albedoLod0(int face, vec3 p, float lod) {
+  // #band
+  if (inBand(face, p)) return vec3(0.560, 0.600, 0.660); // 窓枠（開口のうち、ガラスでない所）。明るい青みのグレー
+  // #end
   if (face == 3) return texAlbedo(3, p, vec3(${FLOOR_ALBEDO.toFixed(3)}), lod);
   if (onScreen(face, p)) return vec3(${SCREEN_ALBEDO.toFixed(3)}) * vec3(0.92, 0.96, 1.05);
   return texAlbedo(face, p, vec3(${WALL_ALBEDO.toFixed(3)}), lod);
@@ -1117,6 +1184,22 @@ float shimCell(vec2 x, float t) {
   }
   return sqrt(d2) - sqrt(d1);
 }
+// 同じ点のIとHは、ゆがめた座標と網目を共有。フラグメントごとに初期化される。
+bool gShimValid = false;
+vec2 gShimQ;
+vec3 gShimBase;
+vec3 shimBase(vec2 q) {
+  if (gShimValid && all(equal(q, gShimQ))) return gShimBase;
+  float t = uShimShape.w;
+  vec2 x = q / uShimShape.x;
+  if (uShimShape.z != 0.0) {
+    x += uShimShape.z * vec2(orgNoise(x * 0.5, t), orgNoise(x * 0.5 + 7.3, 1.1 * t));
+  }
+  gShimQ = q;
+  gShimBase = vec3(x, shimCell(x, t));
+  gShimValid = true;
+  return gShimBase;
+}
 bool curtAbove() { return uCurtSrc.x > 0.5; }
 // H の網目に沿った幕のぼかし（網目の 1 つ分 = 1）。空気の中の筋を調べる点の間隔に合わせて幕を広げ、細い幕を飛ばして縞（モアレ）が出ないようにする
 float gCurtBlur = 0.0;
@@ -1154,9 +1237,7 @@ float curtainMask(vec3 p) {
   // 幕の厚みは「日が差す所の割合」、縁は「縁のやわらかさ」で決める
   if (curtAbove() && uCurtTop.w > 0.5) {
     float ts = uShimShape.w;
-    vec2 x = q / uShimShape.x;
-    x += uShimShape.z * vec2(orgNoise(x * 0.5, ts), orgNoise(x * 0.5 + 7.3, 1.1 * ts));
-    float e = shimCell(x, ts);
+    float e = shimBase(q).z;
     vec2 sw = curtSheetW();
     // 調べる点の間隔だけ幕を広げ、そのぶん淡くする（光の量は変えない）
     float b = gCurtBlur, wE = sw.x + 0.5 * sw.y;
@@ -1805,7 +1886,7 @@ vec3 ambientIrradiance(vec3 p, vec3 n) {
 }
 // 全体照明の光る面そのものの明るさ（目に見える天井パネル。部屋を照らす光は ambientIrradiance で足すので、ここは見え方だけ）
 vec3 ambientPanel(int face, vec3 p) {
-  return face == 2 && p.x > uAmbRect.x && p.x < uAmbRect.y && p.z > uAmbRect.z && p.z < uAmbRect.w ? uAmbL : vec3(0.0);
+  return uAmbPanelOn > 0.5 && face == 2 && p.x > uAmbRect.x && p.x < uAmbRect.y && p.z > uAmbRect.z && p.z < uAmbRect.w ? uAmbL : vec3(0.0);
 }
 // 部屋の中の点 p（面の向き n）が受ける灯台の光。灯火の方へ窓を通って外へ出られれば届く（ガラスなら、その色を掛ける）
 vec3 lighthouseIrr(vec3 p, vec3 n) {
@@ -2095,7 +2176,7 @@ void main() {
     vec3 n = inwardNormal(f, p);
     sum += indirect(p + n * EPS, n);
   }
-  vec3 col = sum / float(uSpp);
+  vec3 col = sum / float(uSpp) * uLightGain.x; // 照り返しの明るさ
   if (any(isnan(col)) || any(isinf(col))) col = vec3(0.0);
   vec3 prev = texture(uPrev, vUv).rgb;
   fragColor = vec4(mix(prev, col, uBlend), 1.0);
@@ -2108,6 +2189,7 @@ ${common}
 ${causticRead}
 uniform sampler2D uAccum;
 uniform sampler2D uCurtTex;  // I：光のカーテンの筋（小さい画像で求めたもの。curtainFrag）
+uniform vec4 uCurtJit;       // I：筋を求めるときの毎フレームのずらし（画素の中の x・y、視線の上の点の並び）と、前のフレームを残す割合
 uniform sampler2D uCloudTex; // 窓越しに見える雲（半分の解像度で求めたもの。cloudFrag）
 // 筋の画像を、まわりの画素と混ぜて読む（小さい画像の 1 画素の幅で 4 か所を読み、線形補間と合わせて約 3×3 画素をならす。
 // 点の位置をずらしたざらつきが、引き伸ばすと点の模様に見えるため）
@@ -2455,16 +2537,17 @@ vec3 shimSat(vec3 c) {
 }
 // 網目を置く位置。面に置くときは、面の向きに合わせた 2 つの軸（床・天井は左右と奥行き、左右の壁は奥行きと高さ、奥と手前の壁は左右と高さ）
 vec3 shimmer(vec3 p, vec3 n) {
+  if (uShimOn == 0.0) return vec3(1.0);
   vec2 q;
   // I と融合するときは、カーテンと同じ空の面に網目を置く（カーテンと一緒に流れ、日差しの向きに写る）
   if (uCurtFuse > 0.5 && (uSunDir.y > 0.02 || curtAbove())) q = curtainPlane(p);
   else if (uShimSurface > 0.5) q = abs(n.y) > 0.5 ? p.xz : (abs(n.x) > 0.5 ? p.zy : p.xy);
   else if (windowSd(p, q) > 1e2) return vec3(1.0);
   float t = uShimShape.w, w = uShimShape.y;
-  vec2 x = q / uShimShape.x;
-  x += uShimShape.z * vec2(orgNoise(x * 0.5, t), orgNoise(x * 0.5 + 7.3, 1.1 * t));
+  vec3 base = shimBase(q);
+  vec2 x = base.xy;
+  float e = base.z;
   vec2 dd = uShimLook.z * vec2(0.6, 0.8);
-  float e = shimCell(x, t);
   // 線の縁：色の数だけ網目をずらして読み、色ごとの線を重ねる（ぴったり重なった所は色の平均、ずれた所は色が分かれる）
   float nc = uShimColor.x;
   vec3 sum = vec3(0.0);
@@ -2473,13 +2556,18 @@ vec3 shimmer(vec3 p, vec3 n) {
     if (float(j) >= nc) break;
     float s = float(j) / (nc - 1.0);
     vec3 c = shimColorAt(s);
-    sum += c * shimLine(shimCell(x + (2.0 * s - 1.0) * dd, t), w);
+    float cell = e;
+    if (uShimLook.z != 0.0 && 2.0 * s - 1.0 != 0.0) cell = shimCell(x + (2.0 * s - 1.0) * dd, t);
+    sum += c * shimLine(cell, w);
     wsum += dot(c, vec3(0.2126, 0.7152, 0.0722));
   }
   vec3 l = shimSat(sum / max(wsum, 1e-3));
   // 膜の色：色の並びを行って戻る（端の色から反対の端の色へ飛ばない）
-  vec3 film = shimSat(shimColorAt(abs(2.0 * fract(0.5 * orgNoise(x * 0.4 + 2.7, 0.6 * t) + 2.0 * e) - 1.0)));
-  film /= max(dot(film, vec3(1.0 / 3.0)), 1e-3);
+  vec3 film = vec3(1.0);
+  if (uShimLook.w != 0.0) {
+    film = shimSat(shimColorAt(abs(2.0 * fract(0.5 * orgNoise(x * 0.4 + 2.7, 0.6 * t) + 2.0 * e) - 1.0)));
+    film /= max(dot(film, vec3(1.0 / 3.0)), 1e-3);
+  }
   vec3 m = (uShimLook.x * uShimBaseCol + uShimLook.y * l * uShimLineCol) * mix(vec3(1.0), film, uShimLook.w * exp(-e / (4.0 * w)));
   return mix(vec3(1.0), m, uShimOn);
 }
@@ -2488,6 +2576,38 @@ vec3 shimmer(vec3 p, vec3 n) {
 vec3 curtainLight(vec3 p, vec3 n) {
   vec3 k = curtainLightBase(p, n);
   return uCurtFuse > 0.5 && k.x + k.y + k.z > 0.0 ? k * shimmer(p, n) : k;
+}
+
+// ---- I：日差しと交わる所を強める（uCross。真上の光のとき）----
+// 交わる所で色を鮮やかにし、小さな光の点を瞬かせる（演出。空気中のちりや水しぶきが光るように見せる）
+vec3 crossHash3(vec3 c) { return fract(sin(vec3(dot(c, vec3(127.1, 311.7, 74.7)), dot(c, vec3(269.5, 183.3, 246.1)), dot(c, vec3(113.5, 271.9, 124.6)))) * 43758.5453); }
+// 色相 h（0〜1）の鮮やかな色
+vec3 crossHue(float h) { return clamp(abs(fract(h + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0); }
+// 鮮やかさを k 倍にする（明るさ（輝度）は変えない）
+vec3 crossSat(vec3 c, float k) { float l = dot(c, vec3(0.2126, 0.7152, 0.0722)); return max(vec3(0.0), l + (c - l) * k); }
+// 点ごとの瞬き（0〜1）：点ごとにちがう速さ・ずれで、ときどき鋭く明るくなる
+float crossTwinkle(vec3 h) { return pow(0.5 + 0.5 * sin(uCross.w * (1.5 + 2.5 * h.y) + 6.2832 * h.z), 16.0); }
+// 点の色：白に、点ごとの色相を半分混ぜる（虹色にきらめく）
+vec3 crossSparkColor(vec3 h) { return mix(vec3(1.0), crossHue(fract(h.y * 7.3 + h.x)), 0.5); }
+// 面の点 p が受ける日差し sun とカーテンの光 cur を足す。重なる所では色を鮮やかにし、瞬く点を足す
+vec3 crossSurface(vec3 p, vec3 sun, vec3 cur) {
+  vec3 s = sun + cur;
+  if (uCross.x < 0.5) return s;
+  // 重なりの強さ：日差しとカーテンの光の、それぞれの最大に対する割合の小さい方
+  float ss = dot(sun, vec3(1.0)) / max(dot(uSunE, vec3(1.0)), 1e-4);
+  float cc = dot(cur, vec3(1.0)) / max(dot(uCurtE, vec3(1.0)), 1e-4);
+  float ov = clamp(2.0 * min(ss, cc), 0.0, 1.0);
+  if (ov <= 0.0) return s;
+  s = crossSat(s, 1.0 + 2.5 * uCross.y * ov);
+  // 瞬く点：3 cm の升目に 1 つ置き、量に応じて一部の升目だけ使う。大きさは画面の約 1.5 画素
+  vec3 c = floor(p / 0.03), h = crossHash3(c);
+  if (h.x < 0.35 * uCross.z) {
+    vec3 q = (c + 0.2 + 0.6 * crossHash3(c + 17.0)) * 0.03;
+    float r = clamp(1.5 * distance(uCamPos, p) * uPixAngle, 0.002, 0.012);
+    float b = (1.0 - smoothstep(0.0, r, distance(p, q))) * crossTwinkle(h) * ov;
+    s += (uSunE + uCurtE) * (6.0 * b) * crossSparkColor(h);
+  }
+  return s;
 }
 
 // I：カメラから距離 tmax までの視線（部屋の中の部分）で、空気が散らして目に届く日差し（光のカーテンの筋）。
@@ -2510,18 +2630,38 @@ vec3 curtainAir(vec3 o, vec3 d, float tmax, vec2 px) {
   gCurtBlur = above && uCurtTop.w > 0.5 ? dt * length(d.xz) / uShimShape.x : 0.0;
   // 上端を天井より高くしたときは、上端の近くで筋を薄くしていく（光が空から現れるように）
   float fadeLen = top > uRoomMax.y + 0.01 ? max(0.3 * (top - uRoomMin.y), 0.5) : 0.0;
-  float j = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+  // 点の並びは画素ごとにずらし、さらに毎フレームずらす（前のフレームと混ぜて平均すると、視線に沿ってなめらかになる）
+  float j = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))) + uCurtJit.z);
   float sum = 0.0;
   vec3 col = vec3(0.0);
+  // 日差しと交わる所（真上の光のとき）：筋の点のうち日差しも届く所の割合と、瞬く点の光
+  bool xOn = above && uCross.x > 0.5 && uSunDir.y > 0.0 && uSunE.x + uSunE.y + uSunE.z > 0.0;
+  float tot = 0.0, xs = 0.0;
+  vec3 spark = vec3(0.0);
   for (int i = 0; i < 32; i++) {
     if (i >= ns) break;
-    vec3 x = o + d * (t0 + (float(i) + j) * dt);
+    float ti = t0 + (float(i) + j) * dt;
+    vec3 x = o + d * ti;
     float m = curtainMask(x) * (above ? 1.0 : cloudOnly(x));
     if (fadeLen > 0.0) m *= smoothstep(top, top - fadeLen, x.y);
     if (m > 0.002 && (above ? curtReach(x) : seesOutside(x, uSunDir))) {
       // H と融合するときは、筋の中にも網目の明暗と虹色を通す（床のきらめきの線とつながる光の筋）
       if (uCurtFuse > 0.5) col += m * shimmer(x, vec3(0.0, 1.0, 0.0));
       else sum += m;
+      tot += m;
+      if (xOn && seesOutside(x, uSunDir)) {
+        float sh = m * cloudOnly(x);
+        xs += sh;
+        // 瞬く点：40 cm の升目に 1 つ置く（量に応じて一部）。視線がその点の近く（小さい画像の約 1 画素）を通り、この区間にあれば光る
+        vec3 c = floor(x / 0.4), h = crossHash3(c);
+        if (h.x < 0.5 * uCross.z) {
+          vec3 q = (c + 0.1 + 0.8 * crossHash3(c + 31.0)) * 0.4;
+          float tq = dot(q - o, d);
+          float r = max(0.01, tq * uPixAngle * uCurtDiv);
+          float dq = length(q - o - d * tq);
+          if (abs(tq - ti) < 0.5 * dt) spark += sh * (1.0 - smoothstep(0.0, r, dq)) * crossTwinkle(h) * crossSparkColor(h);
+        }
+      }
     }
   }
   gCurtBlur = 0.0;
@@ -2530,7 +2670,11 @@ vec3 curtainAir(vec3 o, vec3 d, float tmax, vec2 px) {
   float phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));
   // 明るさ：日差しが通る道のり 1m あたり、濃さ 1 で日差しの 0.1 倍（どの向きにも同じに散らすときの明るさを 1 とした倍率を掛ける）。
   // 本物の空気より濃い（演出として筋が見えるように）
-  return (above ? uCurtE : uSunE) * (0.1 * uCurtLook.x * 4.0 * PI * phase * dt) * (col + vec3(sum));
+  vec3 air = (above ? uCurtE : uSunE) * (0.1 * uCurtLook.x * 4.0 * PI * phase * dt) * (col + vec3(sum));
+  if (!xOn || xs <= 0.0) return air;
+  // 日差しの中を通る割合だけ、筋の色を鮮やかにし、瞬く点を足す（点の明るさは道のりによらない）
+  float ov = clamp(2.0 * xs / max(tot, 1e-4), 0.0, 1.0);
+  return crossSat(air, 1.0 + 2.5 * uCross.y * ov) + (uSunE + uCurtE) * (0.6 * uCross.z) * spark;
 }
 
 // G：虹のしみ。窓辺の見えない物 i（位置 P）を通った日差しが、日差しの向き d から稜 A のまわりに曲がって進み（向き L）、当たった面にしみを作る。
@@ -2626,7 +2770,7 @@ vec3 sunLight(vec3 p, vec3 n) {
   vec3 sun = uOrgOn > 0.5 ? organicSun(p, n) : sunDirect(p, n);
   if (uGlassMask > 0.5 && sun.x + sun.y + sun.z > 0.0) sun *= glassSunFactor(p, uSunDir, true); // ガラスを通った日差し（色・光の網目・虹）
   if (uShimOn > 0.0 && sun.x + sun.y + sun.z > 0.0) sun *= shimmer(p, n);
-  return sun + prismLight(p, n);
+  return (sun + prismLight(p, n)) * uSurfGain.w; // 日だまりの明るさ
 }
 
 // 照り返しの成分を、同じ面の近くの画素どうしでならす
@@ -2639,7 +2783,11 @@ vec3 smoothedIndirect(vec2 px, int face, vec3 pc) {
   for (int j = -3; j <= 3; j++) {
     for (int i = -3; i <= 3; i++) {
       if (abs(i) > rad || abs(j) > rad) continue;
-      vec2 q = px + vec2(float(i), float(j)) * uStride;
+      if (i == 0 && j == 0) { sum += center; wsum += 1.0; continue; }
+      // 読む位置を画素ごと・点ごとにばらばらに少しずらす（決まった間隔のままだと、平均の本数が少ない間に格子の模様が見える）。真ん中はずらさない
+      vec2 ij = vec2(float(i), float(j));
+      vec2 jt = i == 0 && j == 0 ? vec2(0.0) : fract(sin(vec2(dot(px + ij * 7.13, vec2(12.9898, 78.233)), dot(px - ij.yx * 3.71, vec2(39.346, 11.135)))) * 43758.5453) - 0.5;
+      vec2 q = px + (ij + 0.9 * jt) * uStride;
       if (q.x < 0.0 || q.y < 0.0 || q.x > uRes.x || q.y > uRes.y) continue;
       int f; vec3 p, d;
       if (!primaryHit(q, f, p, d) || f != face || inWindow(f, p) || onScreen(f, p) != onScreen(face, pc)) continue;
@@ -2662,7 +2810,7 @@ vec3 surfaceRadiance(int f, vec3 q, vec3 fallback) {
     vec2 uv = c.xy / c.w * 0.5 + 0.5;
     if (all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) ind = texture(uAccum, uv).rgb;
   }
-  return a * ind + a / PI * (sunLight(q + n * EPS, n) + curtainLight(q + n * EPS, n) + uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
+  return a * ind + a / PI * (crossSurface(q, sunLight(q + n * EPS, n), curtainLight(q + n * EPS, n)) + uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
 }
 
 // 水盤の底に届く日差し。C（プリズムの板）のときは、板で曲がった日差し（水面の揺らぎは省く）
@@ -2758,7 +2906,11 @@ vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
   vec3 lb = texAlbedo(3, b, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + curtainBottom(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
   // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
   vec4 pw = poolPitWall(p, rd);
-  if (pw.w < tb) {
+  if (pw.w <= 0.0) {
+    // くぼみの外（床の板の上の水面）：上向きの床として、ふつうの床と同じ日差しを受ける
+    vec3 top = vec3(p.x, EPS, p.z);
+    lb = min(texAlbedo(3, top, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) * uSurfGain.y, vec3(0.95)) / PI * (sunLight(top, vec3(0.0, 1.0, 0.0)) * (1.0 - fresnelWater(max(uSunDir.y, 0.0))) + PI * ind + spotBottom(top));
+  } else if (pw.w < tb) {
     vec3 w = p + rd * pw.w;
     lb = texAlbedo(3, w, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((pitWallSun(w, pw.xyz) + PI * ind * exp(-WATER_ABS * -w.y)) + spotBottom(w)) * exp(-WATER_ABS * pw.w);
   }
@@ -2784,7 +2936,7 @@ vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
     lr = surfaceRadiance(f2, q, ind);
   }
   lr += spotLamp(o, rr, t2); // 水面に映るライトのきらめき
-  return (1.0 - F) * lb + F * lr;
+  return (1.0 - F) * lb * uLightGain.z + F * lr * uLightGain.y; // 水を通して見える底・水面の映り込みの明るさ
 }
 
 vec3 aces(vec3 x) {
@@ -2807,9 +2959,8 @@ bool isBad(vec3 v) {
 }
 
 // 画素の中の 1 点（q）の明るさ：窓の外・反射率・直射日光・光の揺らぎ
-vec3 subSample(vec2 q, vec3 ind) {
-  int f; vec3 p, d;
-  if (!primaryHit(q, f, p, d)) return OUTSIDE;
+vec3 subSample(vec2 q, vec3 ind, bool hit, int f, vec3 p, vec3 d) {
+  if (!hit) return OUTSIDE;
   vec3 lamp = spotLamp(uCamPos, d, distance(uCamPos, p)); // ライトの器具そのもの
   if (lamp.x + lamp.y + lamp.z > 0.0) return lamp;
   // 水面から上に出た魚（はねている間）・植物
@@ -2830,7 +2981,7 @@ vec3 subSample(vec2 q, vec3 ind) {
     vec2 gg; vec3 gH;
     glassWaves(gf, glassUV(gf, p), gg, gH);
     vec3 tu, tv;
-    glassAxes(gf, tu, tv);
+    glassAxes(gf, p, tu, tv);
     vec3 slope = gg.x * tu + gg.y * tv;
     vec3 gn = normalize(inwardNormal(f, p) - slope);
     float c = clamp(dot(-d, gn), 0.0, 1.0);
@@ -2865,7 +3016,7 @@ vec3 subSample(vec2 q, vec3 ind) {
   if (uPoolOn == 1 && f == 3) return col + w * poolRadiance(p, d, ind2);
   vec3 n = inwardNormal(f, p);
   vec3 a = albedo(f, p);
-  return col + w * (a * ind2 + a / PI * (sunLight(p + n * EPS, n) + curtainLight(p + n * EPS, n) + uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
+  return col + w * (a * ind2 + a / PI * (crossSurface(p, sunLight(p + n * EPS, n), curtainLight(p + n * EPS, n)) + uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
 }
 
 // ---- 構造を見る（デバッグ。パネル「構造を見る」・?debug=reflect / through）----
@@ -2902,7 +3053,7 @@ vec3 debugView(vec2 q) {
     vec2 gg; vec3 gH;
     glassWaves(gf, glassUV(gf, p), gg, gH);
     vec3 tu, tv;
-    glassAxes(gf, tu, tv);
+    glassAxes(gf, p, tu, tv);
     slope = gg.x * tu + gg.y * tv;
     gn = normalize(gn - slope);
   }
@@ -2935,7 +3086,10 @@ void main() {
   for (int k = 0; k < 4; k++) {
     if (k >= ns) break;
     vec2 o = ns == 1 ? vec2(0.0) : vec2(k == 1 || k == 3 ? 0.25 : -0.25, k >= 2 ? 0.25 : -0.25);
-    vec3 c = subSample(px + o, ind);
+    int f = fc; vec3 p = pc, d = dc;
+    bool hit = hitC;
+    if (ns != 1) hit = primaryHit(px + o, f, p, d);
+    vec3 c = subSample(px + o, ind, hit, f, p, d);
     if (!isBad(c)) { col += c; good += 1.0; }
   }
   col *= 4.0 / max(good, 1.0);
@@ -2950,14 +3104,14 @@ void main() {
 // I：光のカーテンの筋だけを、画面の縦横 1/uCurtDiv の小さい画像で求める（筋はぼんやりした光なので、小さく求めて引き伸ばしても見え方はほぼ変わらない）。
 // 画面に出す段階（displayFrag）の関数をそのまま使い、main だけを差し替える
 const curtainFrag = displayFrag.slice(0, displayFrag.indexOf('void main() {')) + /* glsl */ `
-uniform float uCurtDiv;
 void main() {
-  // 小さい画像の画素の真ん中に当たる、画面の画素の位置
-  vec2 px = gl_FragCoord.xy * uCurtDiv;
+  // 小さい画像の画素の中で、毎フレーム少しずつずらした位置に当たる、画面の画素の位置（前のフレームと混ぜて、細かい網目を平均して拾う）
+  vec2 px = (gl_FragCoord.xy + uCurtJit.xy) * uCurtDiv;
   gView = true;
   int fc; vec3 pc, dc;
   bool hit = primaryHit(px, fc, pc, dc);
-  fragColor = vec4(curtainAir(uCamPos, dc, hit ? distance(uCamPos, pc) : 1e3, gl_FragCoord.xy), 1.0);
+  // 前のフレームの筋と混ぜる（描き先の混ぜ方で、新しい値を 1 − 残す割合 の重みで重ねる）
+  fragColor = vec4(curtainAir(uCamPos, dc, hit ? distance(uCamPos, pc) : 1e3, gl_FragCoord.xy), 1.0 - uCurtJit.w);
 }
 `;
 
@@ -2977,6 +3131,8 @@ void main() {
 
 /** room モードを描く方式（WebGL2 版・WebGPU 版で共通） */
 export interface RoomRenderer {
+  setProfiling(on: boolean): void;
+  perf(): RoomPerfReport;
   readonly canvas: HTMLCanvasElement;
   resize(w: number, h: number): void;
   render(frame: RoomFrame): void;
@@ -3133,8 +3289,11 @@ export class GlRoomRenderer implements RoomRenderer {
   /** I：光のカーテンの筋（画面の縦横 1/CURTAIN_DIV） */
   private readonly curtainTarget: THREE.WebGLRenderTarget;
   private readonly curtainMat: THREE.ShaderMaterial;
-  /** 窓越しに見える雲（画面の縦横 1/CLOUD_DIV。perf.cloudHalf のときだけ求める） */
+  /** 光のカーテンの筋の画像に、前のフレームの筋が入っていないとき（作り直した直後・求めていなかった後） */
+  private curtainFresh = true;
+  /** 窓越しに見える雲（画面の縦横 1/uCloudDiv。perf.cloudHalf のときだけ求める） */
   private readonly cloudTarget: THREE.WebGLRenderTarget;
+  private cloudDivNow = 0;
   private readonly cloudMat: THREE.ShaderMaterial;
   private writeT: THREE.WebGLRenderTarget;
   private readonly causticTargets = new Map<number, THREE.WebGLRenderTarget>();
@@ -3166,6 +3325,26 @@ export class GlRoomRenderer implements RoomRenderer {
   private readonly fishMesh: THREE.Mesh;
   private readonly fishShadowMesh: THREE.Mesh;
   private readonly modelGeo = new Map<string, { geo: THREE.BufferGeometry; tex: THREE.DataTexture }[]>();
+
+  private readonly emptyCaustics = new EmptyTargetCache();
+  private timer: GpuTimer | null = null;
+  private profiling = false;
+  private activePasses = new Set<string>();
+  setProfiling(on: boolean): void {
+    if (on === this.profiling) return;
+    this.profiling = on;
+    if (on && !this.timer) this.timer = new GpuTimer(this.renderer.getContext() as WebGL2RenderingContext, 96);
+    this.timer?.reset();
+  }
+  private timing(label: string): void {
+    this.activePasses.add(label);
+    if (this.profiling) this.timer?.begin(label);
+  }
+  private timingEnd(): void { if (this.profiling) this.timer?.end(); }
+  perf(): RoomPerfReport {
+    return { supported: this.timer?.supported ?? false, approximate: /Mac|iPhone|iPad/.test(navigator.platform),
+      rows: Object.entries(ROOM_PASSES).map(([id, label]) => ({ label: id === 'objects' ? '魚・植物＋影' : label, active: this.activePasses.has(id), stats: this.timer?.stats(id) ?? null })) };
+  }
 
   constructor(core: RoomCore) {
     this.core = core;
@@ -3214,7 +3393,7 @@ export class GlRoomRenderer implements RoomRenderer {
       uCausB: { value: causTex(6) },
     };
     const material = (vertexShader: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial =>
-      new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell, core.cloudMethod), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell, core.cloudMethod), depthTest: false, depthWrite: false, uniforms });
+      new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell, core.cloudMethod, core.band), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell, core.cloudMethod, core.band), depthTest: false, depthWrite: false, uniforms });
     this.traceMat = material(vert, traceFrag, { ...shared, ...causticUniforms, uPrev: { value: this.readT.texture }, ...core.trace });
     this.displayMat = material(vert, displayFrag, {
       ...shared, ...causticUniforms, uAccum: { value: this.readT.texture }, ...core.display,
@@ -3224,9 +3403,11 @@ export class GlRoomRenderer implements RoomRenderer {
     });
     // 光のカーテンの段は、画面に出す段階と同じ値を使う（自分が書く画像は読まない）
     this.curtainMat = material(vert, curtainFrag, { ...this.displayMat.uniforms, uCurtTex: { value: null }, uCloudTex: { value: null } });
+    // 筋は前のフレームの筋と混ぜる（新しい値 × a ＋ 前の値 ×（1 − a））
+    Object.assign(this.curtainMat, { transparent: true, blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.ZeroFactor });
     this.cloudMat = material(vert, cloudFrag, { ...this.displayMat.uniforms, uCurtTex: { value: null }, uCloudTex: { value: null } });
     const raw = (vertexShader: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): THREE.RawShaderMaterial =>
-      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell, core.cloudMethod), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell, core.cloudMethod), uniforms, side: THREE.DoubleSide });
+      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: shapeVariant(vertexShader, core.shapes, core.shell, core.cloudMethod, core.band), fragmentShader: shapeVariant(fragmentShader, core.shapes, core.shell, core.cloudMethod, core.band), uniforms, side: THREE.DoubleSide });
     // 描く物ごとの値（描く前に書き換える。両方の材質で同じ物を参照する）
     const obj = { uObjModel: { value: new THREE.Matrix4() }, uObjKind: { value: 0 }, uObjSpec: { value: 0 }, uObjTwo: { value: 0 } };
     this.fishMat = raw(fishVert, fishFrag, { ...shared, ...obj, uViewProj: core.display.uViewProj, uFishColor: { value: null } });
@@ -3278,10 +3459,14 @@ export class GlRoomRenderer implements RoomRenderer {
     this.writeT.setSize(w, h);
     this.fishTarget.setSize(w, h);
     this.curtainTarget.setSize(Math.max(1, Math.ceil(w / CURTAIN_DIV)), Math.max(1, Math.ceil(h / CURTAIN_DIV)));
-    this.cloudTarget.setSize(Math.max(1, Math.ceil(w / CLOUD_DIV)), Math.max(1, Math.ceil(h / CLOUD_DIV)));
+    this.curtainFresh = true;
+    this.cloudDivNow = this.core.shared.uCloudDiv.value;
+    this.cloudTarget.setSize(Math.max(1, Math.ceil(w / this.cloudDivNow)), Math.max(1, Math.ceil(h / this.cloudDivNow)));
   }
 
   render(frame: RoomFrame): void {
+    this.activePasses.clear();
+    this.timer?.poll();
     const renderer = this.renderer;
     if (this.core.textures.key !== this.texKey) this.uploadTextures();
     if (this.core.skyWanted && !this.core.skyReady) {
@@ -3293,12 +3478,14 @@ export class GlRoomRenderer implements RoomRenderer {
       this.skyTex.value = t;
       this.core.skyReady = true;
     }
-    if (frame.screen) this.renderScreenImage(frame.screen);
+    if (frame.screen) { this.timing('screen'); this.renderScreenImage(frame.screen); this.timingEnd(); }
 
     // 段階 0：水面の光の揺らぎ
     const cu = this.causticMat.uniforms;
     renderer.setClearColor(0x000000, 0);
     for (const [face, rt] of this.causticTargets) {
+      if (!this.emptyCaustics.needsRender(face, frame.caustics.some((p) => p.target === face))) continue;
+      this.timing(`caustic-${face}`);
       renderer.setRenderTarget(rt);
       renderer.clear(true, false, false);
       for (const p of frame.caustics) {
@@ -3313,41 +3500,57 @@ export class GlRoomRenderer implements RoomRenderer {
         cu['uTarget']!.value = p.target;
         renderer.render(this.gridScene, this.quadCam);
       }
+      this.timingEnd();
     }
 
     // 段階 1：空の光と照り返し（1 フレームおきにするときは、間のフレームは前の結果をそのまま使う）
     if (frame.trace) {
+      this.timing('trace');
       this.traceMat.uniforms['uPrev']!.value = this.readT.texture;
       this.quad.material = this.traceMat;
       renderer.setRenderTarget(this.writeT);
       renderer.render(this.quadScene, this.quadCam);
       [this.readT, this.writeT] = [this.writeT, this.readT];
+      this.timingEnd();
     }
 
-    if (this.core.shared.uObjOn.value) this.renderObjects();
+    if (this.core.shared.uObjOn.value) { this.timing('objects'); this.renderObjects(); this.timingEnd(); }
 
     // 光のカーテンの筋を、小さい画像で求める（出すときだけ）
     const sh = this.core.shared;
     if (sh.uCurtOn.value > 0.5 && sh.uCurtLook.value.x > 0) {
+      this.timing('curtain');
+      // 作り直した直後・前のフレームで求めていなかったときは、前の筋がないので混ぜない
+      if (this.curtainFresh) this.core.display.uCurtJit.value.w = 0;
+      this.curtainFresh = false;
       this.curtainMat.uniforms['uAccum']!.value = this.readT.texture;
       this.quad.material = this.curtainMat;
       renderer.setRenderTarget(this.curtainTarget);
       renderer.render(this.quadScene, this.quadCam);
-    }
+      this.timingEnd();
+    } else this.curtainFresh = true;
 
-    // 窓越しに見える雲を、小さい画像で求める（半分の解像度にするときだけ）
+    // 窓越しに見える雲を、小さい画像で求める（小さい解像度にするときだけ。大きさを変えたら画像を作り直す）
     if (sh.uCloudPerf.value.x > 0.5 && sh.uCloudOn.value > 0 && sh.uCloudMode.value > 0.5) {
+      this.timing('clouds');
+      if (sh.uCloudDiv.value !== this.cloudDivNow) {
+        this.cloudDivNow = sh.uCloudDiv.value;
+        this.cloudTarget.setSize(Math.max(1, Math.ceil(this.readT.width / this.cloudDivNow)), Math.max(1, Math.ceil(this.readT.height / this.cloudDivNow)));
+      }
       this.cloudMat.uniforms['uAccum']!.value = this.readT.texture;
       this.quad.material = this.cloudMat;
       renderer.setRenderTarget(this.cloudTarget);
       renderer.render(this.quadScene, this.quadCam);
+      this.timingEnd();
     }
 
     // 段階 2：画面に出す
+    this.timing('display');
     this.displayMat.uniforms['uAccum']!.value = this.readT.texture;
     this.quad.material = this.displayMat;
     renderer.setRenderTarget(null);
     renderer.render(this.quadScene, this.quadCam);
+    this.timingEnd();
   }
 
   // 水盤の魚・植物：それだけを画像に描き（光と道のり・色）、日が出ていれば水盤の底に落ちる影の画像も描く
@@ -3439,6 +3642,7 @@ export class GlRoomRenderer implements RoomRenderer {
   }
 
   dispose(): void {
+    this.timer?.reset();
     this.tri.dispose();
     this.grids.pool.dispose();
     this.grids.sea.dispose();

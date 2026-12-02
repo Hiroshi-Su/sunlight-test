@@ -41,6 +41,13 @@ const v3 = (p: Vec3): THREE.Vector3 => new THREE.Vector3(p[0], p[1], p[2]);
 
 /** 面 1 枚（穴あり）を三角形にする。三角形の表が部屋の内側（inward）を向くようにそろえる */
 function faceGeometry(f: StepFace): THREE.BufferGeometry {
+  // 曲面は、曲面の式から取った三角形で描く（輪を平らにつなぐと、ねじれた面になる）
+  if (f.tris) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(f.tris.flat(), 3));
+    g.computeVertexNormals();
+    return g;
+  }
   const n = v3(f.inward).normalize();
   const e1 = new THREE.Vector3().subVectors(v3(f.loops[0]![1]!), v3(f.loops[0]![0]!)).normalize();
   const e2 = new THREE.Vector3().crossVectors(n, e1);

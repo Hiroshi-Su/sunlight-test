@@ -28,6 +28,9 @@ import { type TrailLayer, trailSceneColor } from './trails.ts';
 
 export * from './model.ts';
 
+/** マウスで動かす視点の、縦の見える角度（度） */
+const FREE_FOV = 60;
+
 /** 展示で映す大きさ（プロジェクター 2 台ぶん、32:9） */
 export const EXHIBIT_SIZE = { width: 3840, height: 1080 } as const;
 
@@ -59,6 +62,10 @@ export interface RoomSceneOptions {
   mesh?: RoomMesh | null;
   /** 窓越しに見える空の雲の描き方（シェーダーに入れる描き方のコード。変えるときは部屋を作り直す） */
   cloudMethod?: CloudMethod;
+  /** 展示で映す大きさ（output が 'exhibit'・'actual' のときの基準）。省くと EXHIBIT_SIZE（3840×1080）。kiosk の tri では 5760×1080 */
+  exhibitSize?: { width: number; height: number };
+  /** kiosk の tri：横に 3 つに分けた面を、左・正面・右に 90° ずつ回した 3 台のカメラで撮る（3 つの壁にそれぞれ向けたカメラ。各面は横 90°。WebGPU だけ） */
+  triCameras?: boolean;
 }
 
 /** 合わせるための線に描くもの */
@@ -89,7 +96,7 @@ export function createRoomScene(
 
   // 鑑賞者の位置（部屋の幅の中央・目の高さ）から、スクリーン（奥の壁、-z）を正面に見る。画面の右 = 鑑賞者の右
   const eyeY = Math.min(1.5, H * 0.5);
-  const camera = new THREE.PerspectiveCamera(60, 1, 0.05, 200);
+  const camera = new THREE.PerspectiveCamera(FREE_FOV, 1, 0.05, 200);
   camera.position.copy(view?.camera ?? new THREE.Vector3(0, eyeY, D * 0.4));
 
   const controls = new OrbitControls(camera, renderer.canvas);
@@ -100,11 +107,13 @@ export function createRoomScene(
   controls.update();
 
   let res: RoomResolution = { ...resolution };
+  const exhibitSize = opts.exhibitSize ?? EXHIBIT_SIZE;
+  const triCameras = !!opts.triCameras && !!gpu;
   let size = { width: 1, height: 1 };
   function resize(): void {
     // 出す大きさ。画面の枠のときは、高解像度ディスプレイでも 1 倍（CSS の画素）で数える
     const out = res.output !== 'view'
-      ? EXHIBIT_SIZE
+      ? exhibitSize
       : { width: Math.max(1, container.clientWidth), height: Math.max(1, container.clientHeight) };
     // 計算する大きさ。canvas はこの大きさで描き、CSS で枠いっぱいに引き伸ばす
     const w = Math.max(1, Math.round(out.width * res.scale));
@@ -115,6 +124,18 @@ export function createRoomScene(
       size = { width: w, height: h };
     }
     aspect = out.width / out.height;
+    // tri の 3 台のカメラ：1 台ぶんの縦横比（1 面ぶん）で、横の画角を 90° にする（縦は 16:9 で約 59°）
+    const tri = triCameras && res.output !== 'view';
+    core.shared.uTri.value.set(tri ? 1 : 0, Math.PI / 2, 0, 0);
+    if (tri) aspect /= 3;
+    // 展示と違う縦横比で描くとき（kiosk の tri の 48:9）は、マウスで動かす視点の横の見える範囲を、展示（32:9）と同じにする
+    // （縦の見える角度 60° のままだと横に広く見えすぎ、部屋の手前の端より外まで写る）。そのぶん縦の見える範囲が狭くなる
+    const exhibitAspect = EXHIBIT_SIZE.width / EXHIBIT_SIZE.height;
+    camera.fov = tri
+      ? 2 * THREE.MathUtils.radToDeg(Math.atan(Math.tan(Math.PI / 4) / aspect))
+      : res.output !== 'view' && aspect > exhibitAspect
+      ? 2 * THREE.MathUtils.radToDeg(Math.atan(Math.tan(THREE.MathUtils.degToRad(FREE_FOV / 2)) * exhibitAspect / aspect))
+      : FREE_FOV;
     // 光の軌跡は、計算の解像度によらず出す大きさで描く（画面の枠のときは、高解像度ディスプレイの画素で）
     const k = res.output === 'view' ? devicePixelRatio : 1;
     trails?.setSize(out.width * k, out.height * k);
@@ -177,6 +198,19 @@ export function createRoomScene(
   let last: { input: RoomInput; settings: RoomRenderSettings } | null = null;
   let guideOpts: GuideOptions = { show: false, gridM: 1 };
   let guideDrawn = false;
+  let profiling = false;
+  const cpuSamples: { update: number; submit: number }[] = [];
+  function setProfiling(on: boolean): void {
+    if (profiling === on) return;
+    profiling = on;
+    cpuSamples.length = 0;
+    renderer.setProfiling(on);
+  }
+  function perf() {
+    const n = cpuSamples.length || 1;
+    return { gpu: renderer.perf(), cpuUpdate: cpuSamples.reduce((s, v) => s + v.update, 0) / n,
+      cpuSubmit: cpuSamples.reduce((s, v) => s + v.submit, 0) / n };
+  }
   function render(input: RoomInput, settings: RoomRenderSettings): void {
     let lowered = 0;
     if (calib.mode === 'fixed') applyCalibration();
@@ -187,12 +221,28 @@ export function createRoomScene(
       lowered = horizonDrop();
       camera.position.y -= lowered;
     }
+    // 3 台のカメラ（tri の cams）：見る人を部屋の真ん中に立たせ、正面（奥の壁）を向かせる（左右の面は、そこから左・右の壁を見る）。
+    // 描いた後にマウスで動かす視点へ戻す
+    const triOn = triCameras && res.output !== 'view';
+    const saved = triOn ? { p: camera.position.clone(), q: camera.quaternion.clone() } : null;
+    if (triOn) {
+      camera.position.set(0, camera.position.y, -D / 2);
+      camera.quaternion.identity();
+    }
     camera.updateMatrixWorld();
-    renderer.render(core.frame(input, settings, camera));
+    const t0 = profiling ? performance.now() : 0;
+    const frame = core.frame(input, settings, camera);
+    const t1 = profiling ? performance.now() : 0;
+    renderer.render(frame);
+    if (profiling) {
+      cpuSamples.push({ update: t1 - t0, submit: performance.now() - t1 });
+      if (cpuSamples.length > 120) cpuSamples.shift();
+    }
     last = { input, settings };
     trails?.render(camera, settings.trails, room,
       trailSceneColor(input.lightColor, input.solar.sun.altitude, settings.spot, core.spotOn));
     drawGuides(settings, input);
+    if (saved) { camera.position.copy(saved.p); camera.quaternion.copy(saved.q); camera.updateMatrixWorld(); }
     // マウスで動かす視点の位置は、下げる前に戻す（下げる量は毎フレーム、視点の位置から決め直す）
     if (lowered) { camera.position.y += lowered; camera.updateMatrixWorld(); }
   }
@@ -476,12 +526,16 @@ export function createRoomScene(
     camera,
     controls,
     backend,
+    setProfiling,
+    perf,
     render,
     benchmark,
     resize,
     setResolution,
     setCalibration,
     setGuides,
+    /** 絵を描いている canvas（kiosk の tri で、3 つに切って写すのに使う） */
+    canvas: renderer.canvas,
     /** 今の計算の大きさ（画素） */
     get renderSize(): { width: number; height: number } { return size; },
     currentView,

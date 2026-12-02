@@ -55,7 +55,21 @@ export interface AppConfig {
   logDir: string;
   /** 気象データをどこから取るか。none = 取りに行かない（作った天気だけ）、met = MET Norway の予報（docs/met-norway.md。使う前に規約を受け入れる） */
   weatherSource: WeatherSource;
+  /** kiosk（展示）で出すもの。room = room モードの絵（部屋・雲・天気）、visuals = visuals で保存した映像 */
+  kioskContent: KioskContent;
+  /** kiosk のウィンドウの大きさ。actual = window の大きさのまま（展示の 3840×1080）、fit = 使っているディスプレイの横幅に合わせる（計算は 3840×1080 のまま縮めて出す） */
+  kioskSize: KioskSize;
+  /** kiosk の絵の並べ方。wide = 3840×1080 の 1 枚（展示）、tri = 5760×1080（FHD 3 面ぶん）で描き、3 つに切って 3840×2160 の 4 分割の左上・右上・左下に入れる（右下は黒。4K を 4 分割する機器で 3 台のプロジェクターに出すとき） */
+  kioskLayout: KioskLayout;
 }
+
+export const KIOSK_LAYOUTS = ['wide', 'tri', 'tri-wide', 'tri-cams', 'tri-center', 'tri-center-fit'] as const;
+export type KioskLayout = (typeof KIOSK_LAYOUTS)[number];
+export const KIOSK_SIZES = ['actual', 'fit'] as const;
+export type KioskSize = (typeof KIOSK_SIZES)[number];
+
+export const KIOSK_CONTENTS = ['room', 'visuals'] as const;
+export type KioskContent = (typeof KIOSK_CONTENTS)[number];
 
 export const WEATHER_SOURCES = ['none', 'met'] as const;
 export type WeatherSource = (typeof WEATHER_SOURCES)[number];
@@ -253,6 +267,10 @@ export function parseAppConfig(raw: unknown, file = 'config/app.json'): AppConfi
     logDir: c.str(o, 'logDir', '(root)'),
     // 省いたときは取りに行かない（規約を受け入れるまでは none のまま）
     weatherSource: o['weatherSource'] === undefined ? 'none' : c.oneOf(o, 'weatherSource', '(root)', WEATHER_SOURCES),
+    // 省いたときは room の絵を出す
+    kioskContent: o['kioskContent'] === undefined ? 'room' : c.oneOf(o, 'kioskContent', '(root)', KIOSK_CONTENTS),
+    kioskSize: o['kioskSize'] === undefined ? 'actual' : c.oneOf(o, 'kioskSize', '(root)', KIOSK_SIZES),
+    kioskLayout: o['kioskLayout'] === undefined ? 'wide' : c.oneOf(o, 'kioskLayout', '(root)', KIOSK_LAYOUTS),
   };
   if (c.problems.length) throw new ConfigError(file, c.problems);
   return cfg;

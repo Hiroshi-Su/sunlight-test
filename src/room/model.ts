@@ -45,6 +45,10 @@ export interface RoomInput {
 }
 
 /** 画面の設定（パネルから変える） */
+/** 反射する光の明るさの倍率（RoomRenderSettings.lightGain） */
+export interface LightGain { wall: number; floor: number; ceiling: number; sun: number; bounce: number; waterReflect: number; waterBottom: number }
+export const LIGHT_GAIN_DEFAULT: LightGain = { wall: 1, floor: 1, ceiling: 1, sun: 1, bounce: 1, waterReflect: 1, waterBottom: 1 };
+
 export interface RoomRenderSettings {
   /** 露出（画面の明るさ）。1 が標準 */
   exposure: number;
@@ -53,6 +57,11 @@ export interface RoomRenderSettings {
    * picked：窓・ガラス越しに見える空だけ、画面に出たときに選んだ色になるようにする（部屋を照らす空の光は real と同じ）
    */
   skyLook: SkyLook;
+  /**
+   * 空の上と地平線の近くの色の差（グラデーション）。false なら空を 1 色（上と地平線の近くの色を半分ずつ混ぜた色）にする。
+   * 色の差は「空の色（上・地平線の近く）」の表で、太陽が低いほど大きい。未設定は true
+   */
+  skyGradient?: boolean;
   /** 照り返しの回数。0 = 直接光だけ（照り返しなし） */
   bounces: number;
   /** 照り返しの成分を近くの画素でならす（ざらつきを減らす） */
@@ -69,6 +78,16 @@ export interface RoomRenderSettings {
   waveAmp: number;
   /** 水盤の深さ（m） */
   poolDepthM: number;
+  /**
+   * 窓の帯のある部屋（room-20261130 など）の床。step：STEP のまま（奥の深いくぼみと、手前の床の板）。
+   * flat：R の部屋などと同じ、床いっぱいの浅い水盤（深さは poolDepthM）。未設定は step
+   */
+  poolFloor?: PoolFloor;
+  /** 窓の帯のある部屋（src/room/step-band.ts）：窓枠（ガラスのまわりの枠）を描くか。省くと描く */
+  bandFrame?: boolean;
+  /** 反射する光の明るさの倍率（既定はどれも 1）。wall・floor・ceiling：面が光を返す割合（反射率）、sun：壁・床に当たる直射日光（日だまり）、
+   *  bounce：照り返し（間接光）、waterReflect：水面の映り込み、waterBottom：水を通して見える底 */
+  lightGain?: LightGain;
   /** 窓の外の水面の高さ（床を 0 とした m。負なら床より下） */
   seaLevelM: number;
   /** 窓の外の海の波の作り方（fft = 海の波の統計から FFT で作る（WebGPU のときだけ。WebGL2 では正弦波）、sines = 正弦波 20 本） */
@@ -192,15 +211,17 @@ export interface PerfSettings {
   traceHalf: boolean;
   /** 1 フレームで 1 画素あたり追う光線の本数（1〜8。URL の ?spp= があればそれを使う） */
   spp: number;
-  /** 窓越しに見える雲（光のふり・立体）を、画面の縦横半分の画像で求めて引き伸ばす（雲の計算が約 1/4。縁が少しやわらかくなる） */
+  /** 窓越しに見える雲（光のふり・立体）を、画面より小さい画像で求めて引き伸ばす（縁が少しやわらかくなる） */
   cloudHalf?: boolean;
+  /** cloudHalf のときの画像の大きさ（画面の縦横の何倍か。3/4・1/2・1/3。雲の計算はこの 2 乗に比例） */
+  cloudRes?: number;
   /** 「簡単な立体」の雲で、雲の層の中を調べる回数を 12 から 8 に減らす（濃淡が少し粗くなる） */
   cloudFewSteps?: boolean;
   /** 雲の群れ方（まだら・かたまり）のうち、0 にした方の計算を飛ばす（見た目は変わらない） */
   cloudGroupSkip?: boolean;
 }
 
-export const PERF_DEFAULTS: PerfSettings = { subsample4: true, sunPoints: 12, smoothRadius: 3, traceHalf: false, spp: 2, cloudHalf: false, cloudFewSteps: false, cloudGroupSkip: false };
+export const PERF_DEFAULTS: PerfSettings = { subsample4: true, sunPoints: 12, smoothRadius: 3, traceHalf: false, spp: 2, cloudHalf: false, cloudRes: 0.5, cloudFewSteps: false, cloudGroupSkip: false };
 
 export const SEA_HORIZONS = ['flat', 'real'] as const;
 export type SeaHorizon = (typeof SEA_HORIZONS)[number];
@@ -212,15 +233,20 @@ export type PoolSea = (typeof POOL_SEAS)[number];
  * 水盤が海とつながる面（シェーダーの面の番号のビット。右 0・左 1・手前 4・奥 5）。水盤がオフ、つながないとき、ガラスの壁がないときは 0。
  * 天井はつながらない
  */
-export function poolSeaMask(s: Pick<RoomRenderSettings, 'pool' | 'poolSea' | 'glass'>): number {
+export function poolSeaMask(s: Pick<RoomRenderSettings, 'pool' | 'poolSea' | 'glass'>, band = false): number {
   if (!s.pool || s.poolSea === 'off') return 0;
+  // 窓の帯のある部屋は、ガラスの壁の設定によらず、帯（右・左・奥。横は帯の手前の端 z より奥だけ）でつながる。64 は「窓の帯の部屋」の印
+  if (band) return 1 + 2 + 32 + 64;
   return (['right', 'left', 'front', 'back'] as const).reduce((m, f) => m + (s.glass[f] ? 1 << GLASS_FACE_INDEX[f] : 0), 0);
 }
 
 /** 窓の外の海の高さ（床から m）。水盤を海とつなぐときは、水盤の水面（床の高さ 0）にそろえる */
-export function effectiveSeaLevel(s: Pick<RoomRenderSettings, 'pool' | 'poolSea' | 'glass' | 'seaLevelM'>): number {
-  return poolSeaMask(s) ? 0 : s.seaLevelM;
+export function effectiveSeaLevel(s: Pick<RoomRenderSettings, 'pool' | 'poolSea' | 'glass' | 'seaLevelM'>, band = false): number {
+  return poolSeaMask(s, band) ? 0 : s.seaLevelM;
 }
+
+export const POOL_FLOORS = ['step', 'flat'] as const;
+export type PoolFloor = (typeof POOL_FLOORS)[number];
 
 export const SKY_LOOKS = ['real', 'picked'] as const;
 export type SkyLook = (typeof SKY_LOOKS)[number];
@@ -452,6 +478,8 @@ export interface Openings {
   skyDepthM: number;
   /** R の部分（式で描く角の丸み）を窓にするか */
   rounds: RoundOpen;
+  /** 奥の壁（正面）を外す（ガラスも壁もない、壁いっぱいの開口にする）。窓の帯のある部屋では使わない（帯の窓枠の切り替えを使う） */
+  back?: boolean;
 }
 
 /** ガラスの種類：float = 普通の板ガラス（鉄分でわずかに緑）、lowIron = 高透過ガラス（ほぼ無色）、tinted = 色付きガラス（色を選ぶ） */
@@ -774,6 +802,10 @@ export interface PrismCurtain {
   swaySpeed?: number;
   /** 真上の光のとき、カーテンの上端の高さ（m、床から。0 で天井まで。天井より高くすると、天井の上まで筋が伸びて上端で薄くなる） */
   topM?: number;
+  /** 真上の光のとき、日差し（夜は月明かり）と交わる所を強める：色を鮮やかにし（crossColor 0〜1）、小さな光の点を瞬かせる（crossSparkle 0〜1） */
+  crossOn?: boolean;
+  crossColor?: number;
+  crossSparkle?: number;
 }
 
 export const CURTAIN_FUSES = ['off', 'curtain', 'shimmer'] as const;
@@ -858,6 +890,8 @@ export interface AmbientLight {
   marginM: number;
   /** 色温度（K） */
   kelvin: number;
+  /** 光る面そのものを描くか（false で、部屋は照らすが天井のパネルは見えない。省くと描かない） */
+  showPanel?: boolean;
 }
 
 /** スポットライトの最大の台数（シェーダーの配列の大きさ） */

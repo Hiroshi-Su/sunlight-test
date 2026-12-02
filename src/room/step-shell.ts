@@ -144,7 +144,7 @@ function bsplineSurface(ents: Ents, id: number, unit: number): ((u: number, v: n
 }
 
 /** 面の輪（外側・穴）の点の列（m）。辺の曲線は分けた点、まっすぐな辺は始まりの点 */
-function faceLoops(ents: Ents, face: number, unit: number): Vec3[][] {
+export function faceLoops(ents: Ents, face: number, unit: number): Vec3[][] {
   const vertex = (id: number): Vec3 => point(ents, refs(ents.get(id)!.args)[0]!, unit);
   const loops: Vec3[][] = [];
   const r = refs(ents.get(face)!.args);
@@ -170,6 +170,35 @@ function faceLoops(ents: Ents, face: number, unit: number): Vec3[][] {
   // 外側の輪を先頭に（いちばん長い輪。曲面では、囲む直方体の大きさでは穴の方が大きくなることがある）
   const perimeter = (l: Vec3[]): number => l.reduce((s, p, i) => { const q = l[(i + 1) % l.length]!; return s + Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]); }, 0);
   return loops.sort((x, y) => perimeter(y) - perimeter(x));
+}
+
+/**
+ * 曲面（B スプライン）の面を、部屋の形だけを見るページで描くための三角形（3 点ずつ、shift で部屋の座標に）。
+ * 曲面を n × n に分けて点を取り、輪の点をいちばん近い分け目の (u, v) に写して、輪の内側（穴の外）の升だけを貼る。平らな面などは null
+ */
+export function faceTriangles(ents: Ents, face: number, unit: number, loops3: Vec3[][], shift: (p: Vec3) => Vec3, n = 64): Vec3[] | null {
+  const S = bsplineSurface(ents, refs(ents.get(face)!.args).at(-1)!, unit);
+  if (!S || loops3.length === 0) return null;
+  const grid: Vec3[] = [];
+  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) grid.push(S(i / n, j / n));
+  if (!grid.every((p) => p.every(Number.isFinite))) return null;
+  const uvOf = (p: Vec3): [number, number] => {
+    let best = 0, bd = Infinity;
+    grid.forEach((q, k) => { const d = (q[0] - p[0]) ** 2 + (q[1] - p[1]) ** 2 + (q[2] - p[2]) ** 2; if (d < bd) { bd = d; best = k; } });
+    return [(best % (n + 1)) / n, Math.floor(best / (n + 1)) / n];
+  };
+  const [outer, ...holes] = loops3.map((l) => l.filter((p) => p.every(Number.isFinite)).map(uvOf));
+  if (!outer || outer.length < 3) return null;
+  const out: Vec3[] = [];
+  const at = (i: number, j: number): Vec3 => shift(grid[j * (n + 1) + i]!);
+  for (let j = 0; j < n; j++) {
+    for (let i = 0; i < n; i++) {
+      const u = (i + 0.5) / n, v = (j + 0.5) / n;
+      if (!inside2(outer, u, v) || holes.some((h) => h.length >= 3 && inside2(h, u, v))) continue;
+      out.push(at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j), at(i + 1, j + 1), at(i, j + 1));
+    }
+  }
+  return out.length ? out : null;
 }
 
 /** 平面の多角形（[横, 縦] の点）に入っているか */

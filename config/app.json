@@ -1,7 +1,7 @@
 {
   "mode": "verify",
   "window": {
-    "x": 0,
+    "x": 1512,
     "y": 0,
     "width": 3840,
     "height": 1080,
@@ -13,7 +13,10 @@
   "heartbeatTimeoutSec": 30,
   "startupGraceSec": 180,
   "logDir": "logs",
-  "weatherSource": "none",
+  "weatherSource": "met",
+  "kioskContent": "room",
+  "kioskSize": "actual",
+  "kioskLayout": "wide",
   "_notes": {
     "mode": "\"verify\"=検証 UI / \"visuals\"=映像の制作・調整 / \"kiosk\"=展示用の枠なし全画面。起動引数 --mode=visuals などで上書き可",
     "window": "展示モードのウィンドウ位置とサイズ（px）。2台のプロジェクターを OS 上で横並びにし、左端のディスプレイの原点に合わせる",
@@ -23,6 +26,9 @@
     "heartbeatTimeoutSec": "描画が止まったと判断して再読み込みするまでの秒数",
     "startupGraceSec": "読み込みの直後、「応答なし」でも復帰処理に入らず待つ秒数。room モードを Windows の WebGPU で初めて開くと、シェーダーの組み立てに約 40 秒止まる（2 回目から一瞬）ので、それより十分長くする。省くと 180",
     "logDir": "ログの出力先（プロジェクトからの相対パス）",
+    "kioskContent": "kiosk（展示）で出すもの。\"room\"=room モードの絵（部屋・雲・天気。保存した room の設定で描く）/ \"visuals\"=visuals で保存した映像。キー P でパネル・F で FPS・W で気象データを画面に重ね、Ctrl（Mac は ⌘）+ Shift + P でパネルを別のウィンドウに出す",
+    "kioskLayout": "kiosk の絵の並べ方。\"wide\"=3840×1080 の 1 枚（展示）/ \"tri\"=5760×1080（FHD 3 面ぶん）で描き、3 つに切って 3840×2160 の 4 分割の左上・右上・左下に入れる（右下は黒。4K を 4 分割する機器で 3 台のプロジェクターに出す検証用）。起動引数 --kiosk-layout=tri でも指定できる",
+    "kioskSize": "kiosk のウィンドウの大きさ。\"actual\"=window の位置・大きさのまま（展示の 3840×1080）/ \"fit\"=window の位置にあるディスプレイの横幅に合わせ、縦は 32:9 で上下の真ん中に置く（計算は 3840×1080 のまま縮めて出す。展示の PC 以外で確かめる用）。起動引数 --kiosk-size=fit でも指定できる",
     "weatherSource": "気象データをどこから取るか。\"none\"=取りに行かない（作った天気だけ）/ \"met\"=MET Norway の予報（.env の MET_NORWAY_USER_AGENT が要る。使う前に、責任のある人が MET Norway の規約を読んで受け入れる。docs/met-norway.md）"
   }
 }

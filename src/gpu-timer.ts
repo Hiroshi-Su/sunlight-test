@@ -20,7 +20,10 @@ export class GpuTimer {
   private samples = new Map<string, number[]>();
   private active = false;
 
-  constructor(gl: WebGL2RenderingContext) {
+  private readonly maxPending: number;
+
+  constructor(gl: WebGL2RenderingContext, maxPending = MAX_PENDING) {
+    this.maxPending = maxPending;
     this.gl = gl;
     this.ext = gl.getExtension('EXT_disjoint_timer_query_webgl2') as TimerExt | null;
   }
@@ -31,7 +34,7 @@ export class GpuTimer {
 
   /** 同時に 1 区間だけ計れる。未回収が多いときは計らない（描画は止めない） */
   begin(label: string): void {
-    if (!this.ext || this.active || this.pending.length >= MAX_PENDING) return;
+    if (!this.ext || this.active || this.pending.length >= this.maxPending) return;
     const query = this.gl.createQuery();
     if (!query) return;
     this.gl.beginQuery(this.ext.TIME_ELAPSED_EXT, query);
@@ -68,6 +71,13 @@ export class GpuTimer {
       gl.deleteQuery(p.query);
     }
     this.pending = still;
+  }
+
+  reset(): void {
+    this.end();
+    for (const p of this.pending) this.gl.deleteQuery(p.query);
+    this.pending = [];
+    this.samples.clear();
   }
 
   stats(label: string): GpuStats | null {

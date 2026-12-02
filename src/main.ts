@@ -18,10 +18,14 @@ import { GpuStage } from './gpu/stage.ts';
 import { initWebGpu } from './gpu/webgpu.ts';
 import { type FinalOptions, Stage, type StageLike } from './stage.ts';
 import { el } from './ui/dom.ts';
+import { mountRoomPerf } from './ui/room-perf.ts';
+import { mountParameterPanel } from './ui/parameter-panel.ts';
 import { mountVerify } from './ui/verify.ts';
+import { WEATHER_MODES, type WeatherMode } from './weather.ts';
 import { formatBench, formatPerf, gpuTotalMs } from './ui/perf.ts';
 import { mountModeSwitch } from './ui/mode-switch.ts';
 import { type RoomLocation, type VenuePreset, mountRoomUi } from './ui/room.ts';
+import { mountTriOutput } from './ui/tri-output.ts';
 import { TrailLayer } from './room/trails.ts';
 import { mountVisuals } from './ui/visuals.ts';
 
@@ -55,6 +59,12 @@ async function loadRoomSettingsInBrowser(): Promise<unknown> {
   return Object.values(import.meta.glob('../config/room.json', { eager: true, import: 'default' }))[0] ?? null;
 }
 
+// 保存した room の設定（config/room.json）の、作った天気の日ごとの型の選び方（検証モードの「天気の値」を room と同じにする）
+function savedWeatherMode(saved: unknown): WeatherMode {
+  const m = (saved as { weather?: { mode?: unknown } } | null)?.weather?.mode;
+  return WEATHER_MODES.find((w) => w === m) ?? 'random';
+}
+
 async function saveRoomSettings(file: unknown): Promise<void> {
   if (bridge) return bridge.saveRoom(file);
   if (!import.meta.env.DEV) throw new Error('保存は Electron か開発サーバーでのみ使えます');
@@ -70,6 +80,26 @@ const visualsConfig: VisualsConfig = params.get('scene') ? { ...loadedVisuals, a
 const urlMode = params.get('mode');
 const mode: AppMode = bridge?.mode ?? (APP_MODES.find((m) => m === urlMode) ?? 'verify');
 document.body.classList.add(`mode-${mode}`);
+// kiosk（展示）で出すもの：room の絵（既定）か visuals の映像（?kiosk=visuals。アプリでは config/app.json の kioskContent）。
+// room の絵のときは、中身は room モードと同じで、パネル・状態表示を隠して絵だけを画面いっぱいに出す（src/ui/room.ts の kiosk）
+const kioskRoom = mode === 'kiosk' && params.get('kiosk') !== 'visuals';
+const roomMode = mode === 'room' || kioskRoom;
+const roomPerf = roomMode ? mountRoomPerf() : null;
+if (kioskRoom) document.body.classList.add('mode-room', 'kiosk-room');
+// kiosk の tri：3 面（FHD 3 つ）に分けて、3840×2160 の 4 分割に写す（src/ui/tri-output.ts）。
+// ?layout=tri：今までの展示と同じ 32:9（3840×1080）の絵を、縦横比を変えずに 3 面の真ん中に置く（両端は黒）
+// ?layout=tri-wide：5760×1080（48:9）で描いて 3 面いっぱいに出す
+// ?layout=tri-cams：3 台のカメラ（左・正面・右に 90° ずつ。見る人は部屋の真ん中。試作。WebGPU だけ）
+// 展示の画面で V を押すと、fit → wide → cams の順に切り替わる（部屋を作り直す）
+const layoutParam = params.get('layout');
+// center：正面のプロジェクター（②）だけに映す。1 台ぶん（1920×1080、16:9）の絵を描き、① と ③ は黒
+// center-fit：正面（②）だけに、展示と同じ 32:9 の絵を比率そのままで入れる（1920×540、上下は黒。左右は切れない）
+const TRI_MODES = ['fit', 'wide', 'cams', 'center', 'center-fit'] as const;
+type TriMode = (typeof TRI_MODES)[number];
+const kioskTri = kioskRoom && !!layoutParam && (layoutParam === 'tri' || TRI_MODES.some((m) => layoutParam === `tri-${m}`));
+let triMode: TriMode = TRI_MODES.find((m) => layoutParam === `tri-${m}`) ?? 'fit';
+if (mode === 'room') mountParameterPanel(el('room-panel', HTMLElement));
+if (mode === 'visuals') mountParameterPanel(el('panel', HTMLElement));
 
 const site = resolveSite(siteConfig, params.get('site') ?? siteConfig.activeSite);
 const clock = new Clock(site.utcOffsetMinutes);
@@ -129,7 +159,7 @@ const verifyUi = mode === 'verify'
   ? mountVerify(clock, site, siteConfig.sites[site.name]!.screen.magneticDeclination, {
     setArrow: (on) => { arrowOn = on; },
     setStripes: (on) => { verifyParams['stripes'] = on; },
-  }, arrowOn, lightDebug.params)
+  }, arrowOn, lightDebug.params, savedWeatherMode(bridge ? bridge.room : await loadRoomSettingsInBrowser()))
   : null;
 const visualsUi = mode === 'visuals'
   ? mountVisuals(clock, visualsConfig, {
@@ -168,8 +198,8 @@ const rebuildRoom = (): void => {
 };
 // 会場の値（パース合わせの出発点）。非公開の会場のデータ（src/private/site/）があるときだけ読む。ないときは「会場の値を入れる」を出さない
 const loadVenueFit = Object.values(import.meta.glob<{ venueRoomPreset: () => VenuePreset }>('./private/site/venue-fit.ts'))[0];
-const venuePreset = mode === 'room' && loadVenueFit ? (await loadVenueFit()).venueRoomPreset() : null;
-const roomUi = mode === 'room'
+const venuePreset = roomMode && loadVenueFit ? (await loadVenueFit()).venueRoomPreset() : null;
+const roomUi = roomMode
   ? mountRoomUi(clock, roomEntry.room, roomEntry.window, site.windowSide, bridge ? bridge.room : await loadRoomSettingsInBrowser(), {
     onWindowSide: (side) => { roomSite = locatedSite(withWindowSide(site, side)); rebuildRoom(); },
     locations: roomLocations,
@@ -186,6 +216,9 @@ const roomUi = mode === 'room'
     fishPos: () => room?.fishPos ?? null,
     currentView: () => room?.currentView(),
     onCloudMethod: rebuildRoom,
+    kiosk: kioskRoom,
+    // ディスプレイの横幅に合わせるときも、計算は展示の 3840×1080 を基準にする（tri は 5760×1080）
+    kioskFit: kioskRoom && (params.get('kioskSize') === 'fit' || kioskTri),
   })
   : null;
 if (roomUi) {
@@ -193,16 +226,46 @@ if (roomUi) {
   roomSite = locatedSite(withWindowSide(site, roomUi.side));
 }
 // 部屋の中央の光の軌跡（部屋を作り直しても線の動きが続くよう、1 つだけ作る）
-const trailLayer = mode === 'room' ? new TrailLayer(el('roomTrails', HTMLCanvasElement)) : null;
+const trailLayer = roomMode ? new TrailLayer(el('roomTrails', HTMLCanvasElement)) : null;
 const buildRoom = (view?: RoomView) =>
   createRoomScene(el('roomStage', HTMLDivElement), roomSite.windowSide, roomUi?.room ?? roomEntry.room, roomSite.facingAzimuth, {
     view, gpu: webgpu, resolution: roomUi?.resolution, calibration: roomUi?.calibration, guide: el('roomGuide', HTMLCanvasElement), trails: trailLayer,
     mesh: roomMesh(roomUi?.settings.roomModel ?? 'box'),
     cloudMethod: roomUi?.settings.cloudMethod ?? 'flat',
+    exhibitSize: !kioskTri || triMode === 'fit' || triMode === 'center-fit' ? undefined : triMode === 'center' ? { width: 1920, height: 1080 } : { width: 5760, height: 1080 },
+    triCameras: kioskTri && triMode === 'cams',
   });
 // 保存した視点（「今の設定を既定にする」で保存したマウスの視点）があれば、そこから始める
-if (mode === 'room') { room = buildRoom(roomUi?.savedView); if (roomUi) room.setGuides(roomUi.guides); }
+if (roomMode) { room = buildRoom(roomUi?.savedView); if (roomUi) room.setGuides(roomUi.guides); }
 if (room) addEventListener('resize', () => room?.resize());
+// tri：描いた絵（部屋と光の軌跡）を 3 つに切って写す。部屋を作り直しても、今の部屋の canvas を読む
+const triOutput = kioskTri ? mountTriOutput(() => (room ? [room.canvas, el('roomTrails', HTMLCanvasElement)] : []), () => triMode === 'fit' || triMode === 'center-fit', () => triMode === 'center' || triMode === 'center-fit') : null;
+if (kioskTri) {
+  // V：tri の出し方を切り替える。切り替えたモードの名前を、画面の真ん中に 2 秒出す
+  const label = document.createElement('div');
+  label.id = 'tri-mode';
+  label.hidden = true;
+  document.body.appendChild(label);
+  const TRI_LABEL: Record<TriMode, string> = {
+    fit: 'fit：32:9 の絵を比率そのままで真ん中に（両端は黒）',
+    wide: 'wide：48:9 で 3 面いっぱい（縦が狭い）',
+    cams: 'cams：3 台のカメラ（左・正面・右に 90°。部屋の真ん中から。試作）',
+    center: 'center：正面（②）だけに映す（16:9。① と ③ は黒。左右は切れる）',
+    'center-fit': 'center-fit：正面（②）に 32:9 の全体を入れる（上下は黒）',
+  };
+  let hideAt = 0;
+  addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.key.toLowerCase() !== 'v') return;
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
+    e.preventDefault();
+    triMode = TRI_MODES[(TRI_MODES.indexOf(triMode) + 1) % TRI_MODES.length]!;
+    rebuildRoom();
+    label.textContent = TRI_LABEL[triMode];
+    label.hidden = false;
+    const at = (hideAt = performance.now() + 2000);
+    setTimeout(() => { if (hideAt === at) label.hidden = true; }, 2000);
+  });
+}
 // 開発サーバーだけ：動作確認のスクリプトから room の視点を動かせるようにする
 if (import.meta.env.DEV) Object.assign(window, { __room: () => room, __trails: () => trailLayer });
 const roomParamCache = new Map<string, ParamValues>();
@@ -255,6 +318,9 @@ let beatAt = performance.now();
 let moonNow: MoonPosition | null = null;
 let lit = 0;
 let fps = 60;
+// 1 フレームの間隔（秒）をならしたもの。FPS は 1 ÷ これ。
+// 「1 ÷ 間隔」をならすと、間隔が短い・長いを繰り返すとき（パネルをスクロールした後など）に、短い方に引っぱられて実際より大きく出る
+let frameDt = 1 / 60;
 
 const jsHeapMB = (): number | null => {
   const mem = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
@@ -270,7 +336,10 @@ function frame(now: number): void {
   }
   const dt = (now - last) / 1000;
   last = now;
-  if (dt > 0) fps += (1 / dt - fps) * 0.05;
+  if (dt > 0) {
+    frameDt += (Math.min(dt, 1) - frameDt) * 0.05;
+    fps = 1 / frameDt;
+  }
   clock.tick(dt);
 
   const s = solarState(clock.date, room ? roomSite : site);
@@ -302,7 +371,9 @@ function frame(now: number): void {
     moonNow = moonPosition(clock.date, roomSite.latitude, roomSite.longitude);
     const stars = { lstDeg: localSiderealDeg(clock.date, roomSite.longitude), latDeg: roomSite.latitude };
     const where = { date: clock.date, latitude: roomSite.latitude, longitude: roomSite.longitude, utcOffsetMinutes: roomSite.utcOffsetMinutes };
+    room.setProfiling(roomPerf?.enabled ?? false);
     room.render({ solar: s, moon: moonNow, lightColor, sky: input.sky, screen, stars, where }, roomUi.settings);
+    triOutput?.draw();
   } else {
     const { def, params: p, opts } = current(lit, lightColor);
     stage.setScene(def);
@@ -341,6 +412,7 @@ function frame(now: number): void {
     const perf = formatPerf(stage.gpu(), fps, stage.backend);
     verifyUi?.update(s, perf, verifyParams);
     visualsUi?.updateStatus(s, lit, perf);
+    if (room && roomPerf?.enabled) roomPerf.update(room.perf(), fps, room.backend);
     if (room) roomUi?.updateStatus(s, lit, room.samples, room.backend, room.renderSize, room.spotOn, fps, fpsLimit(), room.moonOn, moonNow);
   }
   requestAnimationFrame(frame);

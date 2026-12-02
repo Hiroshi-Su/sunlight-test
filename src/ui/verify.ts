@@ -5,7 +5,10 @@ import { kelvinAt } from '../palette.ts';
 import { type ParamValues, WINDOW_SIDE_LABEL } from '../config.ts';
 import type { ParamSpec } from '../scenes/types.ts';
 import { type Site, type SolarState, solarState } from '../solar.ts';
+import { type WeatherMode, madeWeather } from '../weather.ts';
+import type { LiveWeather } from '../met-norway.ts';
 import { el } from './dom.ts';
+import { metStateText, mountWeatherHud, watchLiveWeather, weatherTableHtml } from './weather-values.ts';
 
 export interface VerifyHooks {
   setArrow(on: boolean): void;
@@ -22,6 +25,8 @@ function formatParamValue(spec: ParamSpec, value: unknown): string {
 export function mountVerify(
   clock: Clock, site: Site, declination: number, hooks: VerifyHooks, arrowOn: boolean,
   paramSpecs: Record<string, ParamSpec>,
+  /** 作った天気の、日ごとの型の選び方（room の保存した設定と同じにする） */
+  weatherMode: WeatherMode = 'random',
 ) {
   const ui = {
     plan: el('plan', HTMLCanvasElement),
@@ -35,6 +40,35 @@ export function mountVerify(
     date: el('date', HTMLInputElement),
     showOverlay: el('showOverlay', HTMLInputElement),
     showStripes: el('showStripes', HTMLInputElement),
+    weather: el('verify-wx', HTMLElement),
+  };
+
+  // 天気の値：MET Norway の今の値（アプリではメイン側から、開発サーバーではアプリが保存した答えから）と、この日時・場所の作った天気
+  const live: { w: LiveWeather | null } = { w: null };
+  live.w = watchLiveWeather((w) => { live.w = w; });
+  let wxAt = -Infinity;
+  // W キーで、同じ表を画面の左上にも重ねる
+  const wxHud = mountWeatherHud();
+  const showWeather = (): void => {
+    const t = performance.now();
+    if (t - wxAt < 500) return;
+    wxAt = t;
+    const lc = clock.local();
+    const offset = Math.round((Date.UTC(lc.y, lc.mo, lc.d, 0, lc.min) - Math.floor(clock.utcMs / 60000) * 60000) / 60000);
+    const made = madeWeather({ ...lc, latitude: site.latitude, longitude: site.longitude, utcOffsetMinutes: offset }, weatherMode);
+    // MET Norway の値は「今」の値。日時を動かしているとき（1 時間より離れている）は、作った天気と時刻が違う
+    const moved = Math.abs(clock.utcMs - Date.now()) >= 3600_000;
+    const html = weatherTableHtml({
+      live: live.w, made, nowMs: clock.utcMs,
+      notes: [
+        metStateText(live.w, true),
+        live.w && moved ? 'MET の列は今の時刻の値（日時を動かしているので、作った天気の列とは時刻が違う）' : '',
+        `作った天気：${site.label} の、この日時の値（日ごとの型の選び方：${weatherMode === 'weekday' ? '季節ごとに曜日で決める' : '日ごとにランダム'}）`,
+        lc.min < 180 ? '作った天気：0〜3 時は、前の日の値からその日の型の値へ移っている途中（型はその日のもの）' : '',
+      ],
+    });
+    ui.weather.innerHTML = html;
+    if (!wxHud.hidden) wxHud.innerHTML = `<div><b>気象データ</b>（W で閉じる）</div>${html}`;
   };
 
   let pathDay: string | null = null;
@@ -110,6 +144,7 @@ export function mountVerify(
         ...perf.map((line, i): [string, string] => [i === 0 ? '性能' : '', line.trim()]),
       ];
       ui.values.innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+      showWeather();
     },
   };
 }
