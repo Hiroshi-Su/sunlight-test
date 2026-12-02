@@ -187,7 +187,7 @@ uniform float uFilletCount;
 uniform float uFilletOpen; // 窓にする角の丸み（ビット：j 番目）
 uniform vec4 uBandF;       // 窓の帯の窓枠の穴（ガラスの入る所）：手前の端 z・下の高さ・上の高さ
 uniform vec4 uSurfGain;    // 反射する光の倍率：壁・床・天井の反射率、日だまり（直射日光）
-uniform vec4 uLightGain;   // 反射する光の倍率：照り返し、水面の映り込み、水を通して見える底
+uniform vec4 uLightGain;   // 反射する光の倍率：照り返し、水面の映り込み、水を通して見える底、色のついた光の色の濃さ
 uniform vec4 uBandR;       // 窓の帯の手前の端の角の丸み：上の角の半径・下の角の半径
 uniform vec4 uBand;        // 窓の帯：（使わない）・手前の端 z・下の高さ・上の高さ（src/room/step-band.ts）
 uniform vec3 uFilletC[MAX_FILLETS]; // 円柱の軸の上の点
@@ -2585,6 +2585,13 @@ vec3 crossHash3(vec3 c) { return fract(sin(vec3(dot(c, vec3(127.1, 311.7, 74.7))
 vec3 crossHue(float h) { return clamp(abs(fract(h + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0); }
 // 鮮やかさを k 倍にする（明るさ（輝度）は変えない）
 vec3 crossSat(vec3 c, float k) { float l = dot(c, vec3(0.2126, 0.7152, 0.0722)); return max(vec3(0.0), l + (c - l) * k); }
+// 色のついた光の色の濃さ（uLightGain.w。src/room/gpu.ts と同じ）
+vec3 lightSat(vec3 c) {
+  float k = uLightGain.w;
+  if (abs(k - 1.0) < 1e-3) return c;
+  vec3 s = uSunE.x + uSunE.y + uSunE.z > 0.0 ? max(uSunE / max(dot(uSunE, vec3(0.2126, 0.7152, 0.0722)), 1e-6), vec3(1e-3)) : vec3(1.0);
+  return s * crossSat(c / s, k);
+}
 // 点ごとの瞬き（0〜1）：点ごとにちがう速さ・ずれで、ときどき鋭く明るくなる
 float crossTwinkle(vec3 h) { return pow(0.5 + 0.5 * sin(uCross.w * (1.5 + 2.5 * h.y) + 6.2832 * h.z), 16.0); }
 // 点の色：白に、点ごとの色相を半分混ぜる（虹色にきらめく）
@@ -2810,7 +2817,7 @@ vec3 surfaceRadiance(int f, vec3 q, vec3 fallback) {
     vec2 uv = c.xy / c.w * 0.5 + 0.5;
     if (all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) ind = texture(uAccum, uv).rgb;
   }
-  return a * ind + a / PI * (crossSurface(q, sunLight(q + n * EPS, n), curtainLight(q + n * EPS, n)) + uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
+  return a * ind + a / PI * (lightSat(crossSurface(q, sunLight(q + n * EPS, n), curtainLight(q + n * EPS, n)) + uSunE * causticRGB(f, q, n)) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
 }
 
 // 水盤の底に届く日差し。C（プリズムの板）のときは、板で曲がった日差し（水面の揺らぎは省く）
@@ -2903,13 +2910,13 @@ vec3 poolRadiance(vec3 p, vec3 d, vec3 ind) {
       inner = smoothstep(0.0, -0.15, pd); // 日だまりの縁の近くは、光の揺らぎの画像の縁が見えないよう平らな水面の値に
     }
   }
-  vec3 lb = texAlbedo(3, b, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + curtainBottom(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
+  vec3 lb = texAlbedo(3, b, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((lightSat(bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + curtainBottom(b)) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
   // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
   vec4 pw = poolPitWall(p, rd);
   if (pw.w <= 0.0) {
     // くぼみの外（床の板の上の水面）：上向きの床として、ふつうの床と同じ日差しを受ける
     vec3 top = vec3(p.x, EPS, p.z);
-    lb = min(texAlbedo(3, top, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) * uSurfGain.y, vec3(0.95)) / PI * (sunLight(top, vec3(0.0, 1.0, 0.0)) * (1.0 - fresnelWater(max(uSunDir.y, 0.0))) + PI * ind + spotBottom(top));
+    lb = min(texAlbedo(3, top, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) * uSurfGain.y, vec3(0.95)) / PI * (lightSat(sunLight(top, vec3(0.0, 1.0, 0.0))) * (1.0 - fresnelWater(max(uSunDir.y, 0.0))) + PI * ind + spotBottom(top));
   } else if (pw.w < tb) {
     vec3 w = p + rd * pw.w;
     lb = texAlbedo(3, w, vec3(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((pitWallSun(w, pw.xyz) + PI * ind * exp(-WATER_ABS * -w.y)) + spotBottom(w)) * exp(-WATER_ABS * pw.w);
@@ -3016,7 +3023,7 @@ vec3 subSample(vec2 q, vec3 ind, bool hit, int f, vec3 p, vec3 d) {
   if (uPoolOn == 1 && f == 3) return col + w * poolRadiance(p, d, ind2);
   vec3 n = inwardNormal(f, p);
   vec3 a = albedo(f, p);
-  return col + w * (a * ind2 + a / PI * (crossSurface(p, sunLight(p + n * EPS, n), curtainLight(p + n * EPS, n)) + uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
+  return col + w * (a * ind2 + a / PI * (lightSat(crossSurface(p, sunLight(p + n * EPS, n), curtainLight(p + n * EPS, n)) + uSunE * causticRGB(f, p, n)) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
 }
 
 // ---- 構造を見る（デバッグ。パネル「構造を見る」・?debug=reflect / through）----
@@ -3111,7 +3118,7 @@ void main() {
   int fc; vec3 pc, dc;
   bool hit = primaryHit(px, fc, pc, dc);
   // 前のフレームの筋と混ぜる（描き先の混ぜ方で、新しい値を 1 − 残す割合 の重みで重ねる）
-  fragColor = vec4(curtainAir(uCamPos, dc, hit ? distance(uCamPos, pc) : 1e3, gl_FragCoord.xy), 1.0 - uCurtJit.w);
+  fragColor = vec4(lightSat(curtainAir(uCamPos, dc, hit ? distance(uCamPos, pc) : 1e3, gl_FragCoord.xy)), 1.0 - uCurtJit.w);
 }
 `;
 

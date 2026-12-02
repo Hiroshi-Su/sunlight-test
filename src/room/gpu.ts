@@ -2489,6 +2489,15 @@ fn curtainLight(p: vec3f, n: vec3f) -> vec3f {
 fn crossHash3(c: vec3f) -> vec3f { return fract(sin(vec3f(dot(c, vec3f(127.1, 311.7, 74.7)), dot(c, vec3f(269.5, 183.3, 246.1)), dot(c, vec3f(113.5, 271.9, 124.6)))) * 43758.5453); }
 fn crossHue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, vec3f(0.0), vec3f(1.0)); }
 fn crossSat(c: vec3f, k: f32) -> vec3f { let l = dot(c, vec3f(0.2126, 0.7152, 0.0722)); return max(vec3f(0.0), l + (c - l) * k); }
+// 色のついた光（プリズムの虹・光のカーテン・きらめきの色など）の色の濃さ（uLightGain.w。1 でそのまま、0 で色なし）。
+// 日差しの色（夕方の赤みなど）は変えないように、日差しの色で割ってから濃さを変え、掛け戻す（src/room/gl.ts と同じ）
+fn lightSat(c: vec3f) -> vec3f {
+  let k = u.uLightGain.w;
+  if (abs(k - 1.0) < 1e-3) { return c; }
+  let se = u.uSunE / max(dot(u.uSunE, vec3f(0.2126, 0.7152, 0.0722)), 1e-6);
+  let s = select(vec3f(1.0), max(se, vec3f(1e-3)), u.uSunE.x + u.uSunE.y + u.uSunE.z > 0.0);
+  return s * crossSat(c / s, k);
+}
 fn crossTwinkle(h: vec3f) -> f32 { return pow(0.5 + 0.5 * sin(u.uCross.w * (1.5 + 2.5 * h.y) + 6.2832 * h.z), 16.0); }
 fn crossSparkColor(h: vec3f) -> vec3f { return mix(vec3f(1.0), crossHue(fract(h.y * 7.3 + h.x)), 0.5); }
 fn crossSurface(p: vec3f, sun: vec3f, cur: vec3f) -> vec3f {
@@ -2713,7 +2722,7 @@ fn surfaceRadiance(f: i32, q: vec3f, fallback: vec3f) -> vec3f {
   var ind = fallback;
   let vu = viewUV(q, false);
   if (vu.z > 0.5) { ind = accumAt(vu.xy * u.uRes); }
-  return a * ind + a / PI * (crossSurface(q, sunLight(q + n * EPS, n), curtainLight(q + n * EPS, n)) + u.uSunE * causticRGB(f, q, n) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
+  return a * ind + a / PI * (lightSat(crossSurface(q, sunLight(q + n * EPS, n), curtainLight(q + n * EPS, n)) + u.uSunE * causticRGB(f, q, n)) + spotIrradiance(q + n * EPS, n)) + screenLight(f, q, 2.0) + ambientPanel(f, q);
 }
 
 // 水盤の底に届く日差し。C（プリズムの板）のときは、板で曲がった日差し（水面の揺らぎは省く）
@@ -2806,13 +2815,13 @@ fn poolRadiance(p: vec3f, d: vec3f, ind: vec3f) -> vec3f {
       inner = smoothstep(0.0, -0.15, pd);
     }
   }
-  var lb = texAlbedo(3, b, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + curtainBottom(b) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
+  var lb = texAlbedo(3, b, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((lightSat(bottomSun(b, fade, edge, flatSun, inner) * objShade(b) + curtainBottom(b)) + PI * ind) * absorb + spotBottom(b) * exp(-WATER_ABS * tb));
   // 底に着く前にくぼみの壁に当たれば、壁の色（日差し・まわりの光・ライト）
   let pw = poolPitWall(p, rd);
   if (pw.w <= 0.0) {
     // くぼみの外（床の板の上の水面）：上向きの床として、ふつうの床と同じ日差しを受ける（src/room/gl.ts と同じ）
     let top = vec3f(p.x, EPS, p.z);
-    lb = min(texAlbedo(3, top, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) * u.uSurfGain.y, vec3f(0.95)) / PI * (sunLight(top, vec3f(0.0, 1.0, 0.0)) * (1.0 - fresnelWater(max(u.uSunDir.y, 0.0))) + PI * ind + spotBottom(top));
+    lb = min(texAlbedo(3, top, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) * u.uSurfGain.y, vec3f(0.95)) / PI * (lightSat(sunLight(top, vec3f(0.0, 1.0, 0.0))) * (1.0 - fresnelWater(max(u.uSunDir.y, 0.0))) + PI * ind + spotBottom(top));
   } else if (pw.w < tb) {
     let w = p + rd * pw.w;
     lb = texAlbedo(3, w, vec3f(${POOL_ALBEDO.toFixed(3)}), -1.0) / PI * ((pitWallSun(w, pw.xyz) + PI * ind * exp(-WATER_ABS * -w.y)) + spotBottom(w)) * exp(-WATER_ABS * pw.w);
@@ -2907,7 +2916,7 @@ fn subSample(q: vec2f, ind: vec3f, h: Primary) -> vec3f {
   if (u.uPoolOn > 0.5 && f == 3) { return col + w * poolRadiance(p, d, ind2); }
   let n = inwardNormal(f, p);
   let a = albedo(f, p);
-  return col + w * (a * ind2 + a / PI * (crossSurface(p, sunLight(p + n * EPS, n), curtainLight(p + n * EPS, n)) + u.uSunE * causticRGB(f, p, n) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
+  return col + w * (a * ind2 + a / PI * (lightSat(crossSurface(p, sunLight(p + n * EPS, n), curtainLight(p + n * EPS, n)) + u.uSunE * causticRGB(f, p, n)) + spotIrradiance(p + n * EPS, n)) + screenLight(f, p, -1.0) + ambientPanel(f, p));
 }
 
 // ---- 構造を見る（デバッグ。src/room/gl.ts の debugView と同じ）----
@@ -3006,7 +3015,7 @@ const curtainShader = displayShader.slice(0, displayShader.indexOf('@fragment fn
   gView = true;
   let h = primaryHit(px);
   // 前のフレームの筋と混ぜる（描き先の混ぜ方で、新しい値を 1 − 残す割合 の重みで重ねる）
-  return vec4f(curtainAir(u.uCamPos, h.dir, select(1e3, distance(u.uCamPos, h.p), h.ok), fc), 1.0 - u.uCurtJit.w);
+  return vec4f(lightSat(curtainAir(u.uCamPos, h.dir, select(1e3, distance(u.uCamPos, h.p), h.ok), fc)), 1.0 - u.uCurtJit.w);
 }
 `;
 

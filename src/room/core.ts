@@ -475,7 +475,7 @@ export class RoomCore {
       uFilletOpen: { value: 0 },                                 // 窓にする角の丸み（ビット：j 番目）
       uBandF: { value: new THREE.Vector4() },                      // 窓の帯の窓枠の穴（ガラスの入る所）：手前の端 z・下の高さ・上の高さ
       uSurfGain: { value: new THREE.Vector4(1, 1, 1, 1) },          // 反射する光の倍率：壁・床・天井の反射率、日だまり（直射日光）
-      uLightGain: { value: new THREE.Vector4(1, 1, 1, 0) },         // 反射する光の倍率：照り返し、水面の映り込み、水を通して見える底
+      uLightGain: { value: new THREE.Vector4(1, 1, 1, 1) },         // 反射する光の倍率：照り返し、水面の映り込み、水を通して見える底、色のついた光の色の濃さ
       uBandR: { value: new THREE.Vector4() },                      // 窓の帯の手前の端の角の丸み：上の角の半径・下の角の半径
       uBand: { value: new THREE.Vector4() },                       // 窓の帯：（使わない）・手前の端 z・下の高さ・上の高さ（src/room/step-band.ts）
       uFilletC: { value: Array.from({ length: MAX_FILLETS }, () => new THREE.Vector3()) }, // 円柱の軸の上の点
@@ -1062,7 +1062,7 @@ export class RoomCore {
     s.uAmbPanelOn.value = amb.showPanel ? 1 : 0;
     const lg = { ...LIGHT_GAIN_DEFAULT, ...settings.lightGain };
     s.uSurfGain.value.set(lg.wall, lg.floor, lg.ceiling, lg.sun);
-    s.uLightGain.value.set(lg.bounce, lg.waterReflect, lg.waterBottom, 0);
+    s.uLightGain.value.set(lg.bounce, lg.waterReflect, lg.waterBottom, Math.max(0, lg.color));
     if (ambOn) s.uAmbL.value.copy(spotColor({ colorMode: 'kelvin', kelvin: amb.kelvin, color: '#ffffff' } as SpotLight)).multiplyScalar(SPOT_SCALE * AMBIENT_SCALE * amb.strength * spotW);
     else s.uAmbL.value.set(0, 0, 0);
     this.spotOn = n > 0 || ambOn ? spotW : 0;

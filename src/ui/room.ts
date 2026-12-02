@@ -496,6 +496,8 @@ export function mountRoomUi(
   fv.add(settings, 'exposure', 0.1, 8, 0.05).name('露出（明るさ）');
   // 反射する光の明るさ：面・日だまり・照り返し・水面ごとの倍率（既定はどれも 1。露出は全体、こちらは部分ごと）
   const lg = settings.lightGain = { ...LIGHT_GAIN_DEFAULT, ...settings.lightGain };
+  // ?lightColor=0.3 で、色のついた光の色の濃さを変えて開く
+  if (q.has('lightColor')) lg.color = Math.max(0, Number(q.get('lightColor')) || 0);
   const flg = fv.addFolder('反射する光の明るさ（倍率。既定 1）');
   flg.add(lg, 'wall', 0, 2, 0.01).name('壁の明るさ（光を返す割合）');
   flg.add(lg, 'floor', 0, 2, 0.01).name('床の明るさ（光を返す割合）');
@@ -504,6 +506,7 @@ export function mountRoomUi(
   flg.add(lg, 'bounce', 0, 3, 0.01).name('照り返しの明るさ（跳ね返って照らす光）');
   flg.add(lg, 'waterReflect', 0, 2, 0.01).name('水面の映り込みの明るさ');
   flg.add(lg, 'waterBottom', 0, 3, 0.01).name('水を通して見える底の明るさ');
+  flg.add(lg, 'color', 0, 3, 0.01).name('色のついた光の色の濃さ（プリズムの虹・光のカーテン・きらめきの色。0 で色なし。日差しの色は変えない）');
   flg.add({ reset: (): void => { Object.assign(lg, LIGHT_GAIN_DEFAULT); flg.controllersRecursive().forEach((c) => c.updateDisplay()); } }, 'reset').name('すべて 1 に戻す');
   flg.close();
   // 重さ：今の設定で 60 フレーム続けて描き、GPU の処理が終わるまで待って 1 フレームの時間を測る（その間は描画が止まる）

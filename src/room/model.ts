@@ -46,8 +46,8 @@ export interface RoomInput {
 
 /** 画面の設定（パネルから変える） */
 /** 反射する光の明るさの倍率（RoomRenderSettings.lightGain） */
-export interface LightGain { wall: number; floor: number; ceiling: number; sun: number; bounce: number; waterReflect: number; waterBottom: number }
-export const LIGHT_GAIN_DEFAULT: LightGain = { wall: 1, floor: 1, ceiling: 1, sun: 1, bounce: 1, waterReflect: 1, waterBottom: 1 };
+export interface LightGain { wall: number; floor: number; ceiling: number; sun: number; bounce: number; waterReflect: number; waterBottom: number; /** 色のついた光（プリズムの虹・光のカーテン・きらめきの色など）の色の濃さ。1 でそのまま、0 で色なし。日差しの色は変えない */ color: number }
+export const LIGHT_GAIN_DEFAULT: LightGain = { wall: 1, floor: 1, ceiling: 1, sun: 1, bounce: 1, waterReflect: 1, waterBottom: 1, color: 1 };
 
 export interface RoomRenderSettings {
   /** 露出（画面の明るさ）。1 が標準 */
